@@ -1,0 +1,2848 @@
+#!/usr/bin/env python3
+"""
+Superyacht Bridge Status Board  ·  PyQt6
+─────────────────────────────────────────
+Install:  pip install PyQt6
+          pip install Pillow        # recommended — JPG/GIF/TIFF schematic support
+Run:      python superyacht_qt.py
+
+F11 / Escape = toggle fullscreen
+"""
+
+import sys, os, json, copy, datetime, shutil
+import urllib.request, urllib.parse
+
+from PyQt6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QFrame, QLabel, QPushButton,
+    QVBoxLayout, QHBoxLayout, QGridLayout, QStackedWidget, QScrollArea,
+    QTableWidget, QTableWidgetItem, QDialog, QLineEdit,
+    QTextEdit, QComboBox, QCheckBox, QFileDialog, QMessageBox,
+    QSizePolicy, QGraphicsView, QGraphicsScene, QAbstractItemView,
+    QGraphicsItem, QSplitter, QProgressBar
+)
+from PyQt6.QtCore import (
+    Qt, QTimer, QThread, pyqtSignal, QRectF, QRect, QPointF
+)
+from PyQt6.QtGui import (
+    QPainter, QColor, QPen, QBrush, QFont, QPainterPath,
+    QLinearGradient, QPixmap, QImage,
+    QCursor, QPalette, QKeySequence, QShortcut
+)
+
+try:
+    from PIL import Image as PILImage
+    PIL_AVAILABLE = True
+except ImportError:
+    PIL_AVAILABLE = False
+
+# ── Paths ─────────────────────────────────────────────────────────────────────
+CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".superyacht_qt.json")
+ASSETS_DIR  = os.path.join(os.path.expanduser("~"), ".superyacht_assets")
+os.makedirs(ASSETS_DIR, exist_ok=True)
+
+# ── Palette ───────────────────────────────────────────────────────────────────
+BG="#0b0f1a"; BG2="#111827"; BG3="#1a2235"; BG4="#212d45"; BG5="#28375a"
+BD="#253050"
+GOLD="#c8a84b"; GOLD2="#e4c878"; GOLD_D="#3a2e10"
+TEAL="#00c9a7"; TEAL_D="#004d40"
+BLUE="#3b82f6"; BLUE_D="#1e3a6a"
+TH="#eee8d8";  TM="#7888a8";  TL="#505a6e"
+GREEN="#22c55e"; G_BG="#0a2016"; G_BD="#166534"
+AMBER="#f59e0b"; A_BG="#25180a"; A_BD="#78400a"
+RED="#ef4444";   R_BG="#250a0a"; R_BD="#7f1d1d"
+
+# Cached QColor instances — avoids repeated object creation in paint events
+_qc_cache: dict = {}
+def qc(h: str) -> QColor:
+    c = _qc_cache.get(h)
+    if c is None:
+        c = QColor(h)
+        _qc_cache[h] = c
+    return c
+
+# Cached QFont instances
+_qf_cache: dict = {}
+def qf(family: str, size: int, bold: bool = False) -> QFont:
+    key = (family, size, bold)
+    f = _qf_cache.get(key)
+    if f is None:
+        f = QFont(family, size)
+        f.setBold(bold)
+        _qf_cache[key] = f
+    return f
+
+# ── Stylesheets ───────────────────────────────────────────────────────────────
+QSS = f"""
+
+QWidget {{
+    background: {BG};
+    color: {TH};
+    font-family: 'Segoe UI', 'SF Pro Display', sans-serif;
+    font-size: 10pt;
+    border: none;
+    outline: none;
+}}
+QScrollArea, QScrollArea > QWidget > QWidget {{ background: {BG}; }}
+
+QLineEdit, QTextEdit {{
+    background: {BG4};
+    border: 1px solid {BD};
+    border-radius: 6px;
+    padding: 6px 10px;
+    color: {TH};
+    selection-background-color: {BLUE_D};
+}}
+QLineEdit:focus, QTextEdit:focus {{ border-color: {GOLD}; }}
+
+QComboBox {{
+    background: {BG4};
+    border: 1px solid {BD};
+    border-radius: 6px;
+    padding: 6px 10px;
+    color: {TH};
+    min-height: 32px;
+}}
+QComboBox:focus {{ border-color: {GOLD}; }}
+QComboBox::drop-down {{ border: none; width: 28px; }}
+QComboBox::down-arrow {{ width: 10px; height: 10px; }}
+QComboBox QAbstractItemView {{
+    background: {BG3};
+    border: 1px solid {BD};
+    selection-background-color: {BLUE_D};
+    color: {TH};
+    outline: none;
+}}
+
+QPushButton {{
+    background: {BG3};
+    border: 1px solid {BD};
+    border-radius: 6px;
+    padding: 7px 16px;
+    color: {TH};
+}}
+QPushButton:hover  {{ background: {BG4}; border-color: {BD}; }}
+QPushButton:pressed {{ background: {BG5}; }}
+QPushButton[tab="true"] {{
+    background: {BG3};
+    border: none;
+    border-radius: 0;
+    border-bottom: 3px solid transparent;
+    padding: 12px 18px;
+    min-width: 80px;
+    color: {TM};
+}}
+QPushButton[tab="true"]:hover  {{ color: {TH}; background: {BG4}; }}
+QPushButton[tab="true"][active="true"] {{
+    color: {GOLD};
+    border-bottom-color: {GOLD};
+    background: {BG};
+}}
+QPushButton[action="primary"] {{
+    background: {TEAL_D};
+    border-color: {TEAL};
+    color: {TH};
+    font-weight: bold;
+}}
+QPushButton[action="primary"]:hover {{ background: {TEAL}; color: {BG}; }}
+QPushButton[action="danger"] {{
+    background: {R_BG};
+    border-color: {R_BD};
+    color: {RED};
+}}
+QPushButton[action="danger"]:hover {{ background: {RED}; color: white; }}
+QPushButton[action="gold"] {{
+    background: {GOLD_D};
+    border-color: {GOLD};
+    color: {GOLD};
+    font-weight: bold;
+}}
+QPushButton[action="gold"]:hover {{ background: {GOLD}; color: {BG}; }}
+
+QScrollBar:vertical {{
+    background: {BG2};
+    width: 7px;
+    border-radius: 3px;
+    margin: 0;
+}}
+QScrollBar::handle:vertical {{
+    background: {BD};
+    border-radius: 3px;
+    min-height: 24px;
+}}
+QScrollBar::handle:vertical:hover {{ background: {BD}; }}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+QScrollBar:horizontal {{
+    background: {BG2};
+    height: 7px;
+    border-radius: 3px;
+}}
+QScrollBar::handle:horizontal {{
+    background: {BD};
+    border-radius: 3px;
+}}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; }}
+
+QTableWidget {{
+    background: {BG2};
+    gridline-color: {BG3};
+    border: none;
+    selection-background-color: {BLUE_D};
+    font-size: 10pt;
+}}
+QTableWidget::item {{
+    padding: 4px 12px;
+    border-bottom: 1px solid {BG3};
+}}
+QTableWidget::item:selected {{
+    background: {BLUE_D};
+    color: {TH};
+}}
+QHeaderView::section {{
+    background: {BG4};
+    color: {GOLD};
+    font-weight: bold;
+    font-size: 9pt;
+    padding: 10px 12px;
+    border: none;
+    border-right: 1px solid {BG3};
+    border-bottom: 1px solid {BD};
+}}
+QHeaderView::section:hover {{ background: {BG5}; }}
+
+QCheckBox {{ spacing: 8px; color: {TH}; }}
+QCheckBox::indicator {{
+    width: 18px; height: 18px;
+    border: 2px solid {BD};
+    border-radius: 4px;
+    background: {BG4};
+}}
+QCheckBox::indicator:checked {{
+    background: {TEAL};
+    border-color: {TEAL};
+}}
+
+QDialog {{ background: {BG2}; }}
+QToolTip {{
+    background: {GOLD};
+    color: {BG};
+    border: none;
+    padding: 4px 8px;
+    font-weight: bold;
+    border-radius: 4px;
+}}
+QGraphicsView {{ background: {BG}; border: none; }}
+"""
+
+
+# ── Status options ────────────────────────────────────────────────────────────
+OP_STATUS  = ["Planned","Ongoing","Complete","On Hold","Cancelled"]
+RUN_STATUS = ["Scheduled","Departed","At Destination","Returning","Complete","Cancelled"]
+RUN_COLORS = {
+    "Scheduled": TM, "Departed": BLUE, "At Destination": TEAL,
+    "Returning": AMBER, "Complete": GREEN, "Cancelled": TL,
+}
+
+# ── Default config ────────────────────────────────────────────────────────────
+DEFAULT_CFG = {
+    "vessel": {
+        "name":"M/Y AURORA","flag":"🇬🇧","imo":"IMO 1234567",
+        "mmsi":"235 001 000","call_sign":"GAUR",
+        "loa":"85","beam":"14.2","draft":"3.8",
+        "max_speed":"16","range_nm":"4200",
+        "max_guests":12,"max_crew":26,
+        "current_guests":8,"current_crew":24,
+        "year_built":"2018","builder":"Feadship",
+        "classification":"Lloyd's Register",
+    },
+    "voyage": {
+        "current_location":"Monaco, France",
+        "next_location":"Portofino, Italy",
+        "status":"AT ANCHOR","etd":"08:00","eta":"12:30",
+    },
+    "weather": {"api_key":"","use_mock":True},
+    "shell_doors": [
+        {"id":1,"name":"Port Gangway",       "open":False,"deck":"Main Deck"},
+        {"id":2,"name":"Stbd Gangway",        "open":False,"deck":"Main Deck"},
+        {"id":3,"name":"Beach Club",          "open":True, "deck":"Lower Deck"},
+        {"id":4,"name":"Tender Garage Port",  "open":False,"deck":"Lower Deck"},
+        {"id":5,"name":"Tender Garage Stbd",  "open":False,"deck":"Lower Deck"},
+        {"id":6,"name":"Engine Room Access",  "open":False,"deck":"Lower Deck"},
+        {"id":7,"name":"Crew Boarding",       "open":True, "deck":"Lower Deck"},
+        {"id":8,"name":"Provisions Door",     "open":False,"deck":"Lower Deck"},
+    ],
+    "platforms": [
+        {"id":1,"name":"Swim Platform",      "deployed":True, "position":"Stern"},
+        {"id":2,"name":"Port Swim Step",     "deployed":False,"position":"Port Midships"},
+        {"id":3,"name":"Stbd Swim Step",     "deployed":False,"position":"Stbd Midships"},
+        {"id":4,"name":"Port Tender Davit",  "deployed":False,"position":"Port Aft"},
+        {"id":5,"name":"Stbd Tender Davit",  "deployed":False,"position":"Stbd Aft"},
+        {"id":6,"name":"Aft Deck Shade",     "deployed":True, "position":"Aft Deck"},
+    ],
+    "tenders": [
+        {"id":1,"name":"Tender 1","type":"Williams Turbojet 635","operational":False,"activity":"Stowed"},
+        {"id":2,"name":"Tender 2","type":"Castoldi Jet 16",       "operational":False,"activity":"Stowed"},
+        {"id":3,"name":"Jet Ski 1","type":"Sea-Doo RXP-X",        "operational":False,"activity":"Stowed"},
+        {"id":4,"name":"Jet Ski 2","type":"Sea-Doo RXP-X",        "operational":False,"activity":"Stowed"},
+    ],
+    "systems": {
+        "Main Engine Port":"green","Main Engine Stbd":"green",
+        "Generator 1":"green","Generator 2":"amber","Generator 3":"green",
+        "Bow Thruster":"green","Stern Thruster":"green","Stabilisers":"green",
+        "A/C Guest Decks":"green","Watermaker":"green","Fire Suppression":"green",
+    },
+    "tender_runs":[],"operations":[],
+    "tender_activities":[
+        "Stowed","Operational","Guest Transfer","Provisioning Run",
+        "Crew Transfer","Maintenance","Fuelling","Water Sports",
+        "Shore Excursion","On Passage",
+    ],
+    "ga_image_path":"","door_markers":{},"platform_markers":{},
+    "_next_door_id":9,"_next_platform_id":7,
+}
+
+MOCK_WX = {
+    "temp":24.5,"feels_like":25.0,"humidity":65,
+    "description":"Partly Cloudy","icon":"⛅",
+    "wind_speed":12,"wind_dir":"ENE",
+    "visibility_nm":14.0,"pressure":1015,"sea_state":"Slight — 0.5 m",
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# CONFIG
+# ══════════════════════════════════════════════════════════════════════════════
+class Config:
+    def __init__(self):
+        self.d = copy.deepcopy(DEFAULT_CFG)
+        self._load()
+
+    def _load(self):
+        if os.path.exists(CONFIG_PATH):
+            try:
+                with open(CONFIG_PATH,"r",encoding="utf-8") as f:
+                    self._merge(self.d, json.load(f))
+            except Exception: pass
+
+    def save(self) -> bool:
+        try:
+            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+                json.dump(self.d, f, indent=2, ensure_ascii=False)
+            return True
+        except OSError as exc:
+            print(f"[Config] save failed: {exc}", file=sys.stderr)
+            return False
+
+    def _merge(self, base, update):
+        for k,v in update.items():
+            if k in base and isinstance(base[k],dict) and isinstance(v,dict):
+                self._merge(base[k], v)
+            else:
+                base[k] = v
+
+    def get(self, *keys, default=None):
+        d = self.d
+        for k in keys:
+            if not isinstance(d, dict) or k not in d: return default
+            d = d[k]
+        return d
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# WEATHER
+# ══════════════════════════════════════════════════════════════════════════════
+class WeatherWorker(QThread):
+    result = pyqtSignal(dict)
+
+    def __init__(self, cfg: Config):
+        super().__init__()
+        self.cfg = cfg
+
+    def run(self):
+        key  = self.cfg.get("weather","api_key",  default="")
+        mock = self.cfg.get("weather","use_mock", default=True)
+        if mock or not key:
+            self.result.emit(dict(MOCK_WX)); return
+        try:
+            loc = self.cfg.get("voyage","current_location",default="Monaco")
+            url = (f"https://api.openweathermap.org/data/2.5/weather"
+                   f"?q={urllib.parse.quote(loc)}&appid={key}&units=metric")
+            with urllib.request.urlopen(url, timeout=8) as r:
+                raw = json.loads(r.read())
+            m=raw.get("main",{}); w=raw.get("wind",{})
+            wx=raw.get("weather",[{}])[0]; cond=wx.get("main","Clear")
+            dirs=["N","NNE","NE","ENE","E","ESE","SE","SSE",
+                  "S","SSW","SW","WSW","W","WNW","NW","NNW"]
+            wd=dirs[int((w.get("deg",0)+11.25)/22.5)%16]
+            icons={"Clear":"☀","Clouds":"⛅","Rain":"🌧",
+                   "Thunderstorm":"⛈","Snow":"❄","Drizzle":"🌦"}
+            self.result.emit({
+                "temp":round(m.get("temp",20),1),
+                "feels_like":round(m.get("feels_like",20),1),
+                "humidity":m.get("humidity",60),
+                "description":wx.get("description","").title(),
+                "icon":icons.get(cond,"~"),
+                "wind_speed":int(round(w.get("speed",0)*1.94384)),
+                "wind_dir":wd,
+                "visibility_nm":round(raw.get("visibility",18520)/1852,1),
+                "pressure":m.get("pressure",1013),
+                "sea_state":"—",
+            })
+        except Exception:
+            self.result.emit(dict(MOCK_WX))
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# UTILITY WIDGETS
+# ══════════════════════════════════════════════════════════════════════════════
+def make_scroll(widget, bg=BG):
+    sa = QScrollArea()
+    sa.setWidgetResizable(True)
+    sa.setWidget(widget)
+    sa.setStyleSheet(f"QScrollArea, QScrollArea>QWidget>QWidget{{background:{bg};}}")
+    return sa
+
+
+# Semantic font sizes — keeps the whole UI on a coherent scale
+FS_XS  = 8    # micro labels, deck/position subtitles
+FS_SM  = 9    # secondary data, column headers
+FS_MD  = 10   # body / default
+FS_LG  = 12   # section titles, card values
+FS_XL  = 16   # large counters
+FS_2XL = 22   # header counters
+FS_3XL = 26   # clock
+
+
+def label(text, size=FS_MD, bold=False, color=None, parent=None):
+    """Create a QLabel with cached font and current-theme colour."""
+    l = QLabel(text, parent)
+    l.setFont(qf("Segoe UI", size, bold))
+    c = color if color is not None else TH
+    l.setStyleSheet(f"color:{c};background:transparent;")
+    return l
+
+
+def divider(color=BD):
+    f = QFrame()
+    f.setFrameShape(QFrame.Shape.HLine)
+    f.setStyleSheet(f"background:{color};max-height:1px;border:none;")
+    f.setFixedHeight(1)
+    return f
+
+
+def vdivider(color=BD):
+    f = QFrame()
+    f.setFrameShape(QFrame.Shape.VLine)
+    f.setStyleSheet(f"background:{color};max-width:1px;border:none;")
+    f.setFixedWidth(1)
+    return f
+
+
+class Card(QWidget):
+    """Rounded panel with optional border colour."""
+    def __init__(self, bg=BG2, border=BD, radius=10, parent=None):
+        super().__init__(parent)
+        self._bg = qc(bg); self._border = qc(border); self._r = radius
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(0.5,0.5,self.width()-1,self.height()-1),
+                            self._r, self._r)
+        p.fillPath(path, QBrush(self._bg))
+        p.setPen(QPen(self._border, 1))
+        p.drawPath(path)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# DOOR CARD  — custom-painted toggle widget
+# ══════════════════════════════════════════════════════════════════════════════
+class DoorCard(QWidget):
+    toggled = pyqtSignal()
+
+    def __init__(self, item: dict, kind="door", parent=None):
+        super().__init__(parent)
+        self.item = item
+        self.kind = kind
+        self.setMinimumSize(155, 125)
+        self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self._pressed = False
+        self._hovered = False
+        self.setMouseTracking(True)
+
+    @property
+    def _active(self):
+        return self.item.get("open" if self.kind=="door" else "deployed", False)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        W, H = self.width(), self.height()
+        active = self._active
+
+        if self.kind == "door":
+            stripe = qc(RED)   if active else qc(GREEN)
+            body   = qc(R_BG)  if active else qc(G_BG)
+            border = qc(R_BD)  if active else qc(G_BD)
+            status = "OPEN"    if active else "CLOSED"
+            icon   = "▣"       if active else "▪"
+        else:
+            stripe = qc(AMBER)  if active else qc(BLUE)
+            body   = qc(A_BG)   if active else qc(BLUE_D)
+            border = qc(A_BD)   if active else qc(BLUE_D)
+            status = "DEPLOYED" if active else "STOWED"
+            icon   = "⤢"        if active else "⊟"
+
+        # Hover tint
+        if self._hovered and not self._pressed:
+            body = body.lighter(115)
+        if self._pressed:
+            body = stripe.darker(200)
+
+        # Card body
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(1,1,W-2,H-2), 9, 9)
+        p.fillPath(path, QBrush(body))
+        p.setPen(QPen(border, 2))
+        p.drawPath(path)
+
+        # Top stripe (clipped to rounded card)
+        sh = max(26, int(H * 0.22))
+        p.setClipPath(path)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(stripe))
+        p.drawRect(QRect(0, 0, W, sh))
+        p.setClipping(False)
+
+        # Status text in stripe
+        p.setPen(QPen(qc("white")))
+        sf = QFont("Segoe UI", max(7, sh//4))
+        sf.setBold(True)
+        p.setFont(sf)
+        p.drawText(QRect(0, 0, W, sh), Qt.AlignmentFlag.AlignCenter, status)
+
+        # Icon
+        isz = max(16, int(H * 0.22))
+        icon_f = QFont("Segoe UI", isz)
+        p.setFont(icon_f)
+        p.setPen(QPen(stripe))
+        p.drawText(QRect(0, sh, W, int(H * 0.38)),
+                   Qt.AlignmentFlag.AlignCenter, icon)
+
+        # Name
+        name = self.item["name"]
+        nf = QFont("Segoe UI", max(7, int(H * 0.085)))
+        nf.setBold(True)
+        p.setFont(nf)
+        p.setPen(QPen(qc(TH)))
+        p.drawText(QRect(6, int(H*0.66), W-12, int(H*0.18)),
+                   Qt.AlignmentFlag.AlignCenter, name)
+
+        # Sub label
+        sub = self.item.get("deck", self.item.get("position",""))
+        sf2 = QFont("Segoe UI", max(6, int(H * 0.07)))
+        p.setFont(sf2)
+        p.setPen(QPen(qc(TM)))
+        p.drawText(QRect(4, int(H*0.83), W-8, int(H*0.10)),
+                   Qt.AlignmentFlag.AlignCenter, sub)
+
+        # Tap hint
+        hf = QFont("Segoe UI", max(6, int(H * 0.065)))
+        p.setFont(hf)
+        p.setPen(QPen(qc(TL)))
+        p.drawText(QRect(4, int(H*0.92), W-8, int(H*0.08)),
+                   Qt.AlignmentFlag.AlignCenter, "tap to toggle")
+
+    def enterEvent(self, e):   self._hovered = True;  self.update()
+    def leaveEvent(self, e):   self._hovered = False; self.update()
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True; self.update()
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and self._pressed:
+            self._pressed = False
+            key = "open" if self.kind=="door" else "deployed"
+            self.item[key] = not self.item.get(key, False)
+            self.toggled.emit(); self.update()
+
+    def refresh(self): self.update()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# GA MARKER  — interactive QGraphicsItem for the schematic overlay
+# ══════════════════════════════════════════════════════════════════════════════
+class GAMarkerItem(QGraphicsItem):
+    S = 28    # half-size of square
+
+    def __init__(self, item: dict, kind: str, app, parent=None):
+        super().__init__(parent)
+        self.item = item
+        self.kind = kind
+        self.app  = app
+        self._hovered = False
+        self._flash   = False
+        self.setAcceptHoverEvents(True)
+        self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.setToolTip(item["name"])
+
+    def boundingRect(self):
+        S = self.S
+        return QRectF(-S-8, -S-40, (S+8)*2, (S+8)*2 + 52)
+
+    def paint(self, p: QPainter, option, widget):
+        S = self.S
+        active = self.item.get("open" if self.kind=="door" else "deployed", False)
+
+        if self.kind == "door":
+            stripe = qc(RED)    if active else qc(GREEN)
+            body   = qc(R_BG)   if active else qc(G_BG)
+            border = qc(R_BD)   if active else qc(G_BD)
+            status = "OPEN"     if active else "CLOSED"
+            icon   = "▣"        if active else "▪"
+        else:
+            stripe = qc(AMBER)  if active else qc(BLUE)
+            body   = qc(A_BG)   if active else qc(BLUE_D)
+            border = qc(A_BD)   if active else qc(BLUE_D)
+            status = "DEPLOYED" if active else "STOWED"
+            icon   = "⤢"        if active else "⊟"
+
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        # Flash on toggle
+        if self._flash:
+            p.setOpacity(0.85)
+            body = qc("white")
+
+        # Glow ring when hovered
+        if self._hovered:
+            gpen = QPen(stripe, 2, Qt.PenStyle.DashLine)
+            p.setPen(gpen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRect(QRectF(-S-6, -S-6, (S+6)*2, (S+6)*2))
+
+        # Main square body
+        card = QRectF(-S, -S, S*2, S*2)
+        path = QPainterPath()
+        path.addRoundedRect(card, 6, 6)
+        p.fillPath(path, QBrush(body))
+        p.setPen(QPen(border, 2.5))
+        p.drawPath(path)
+
+        # Top stripe (clipped)
+        sh = int(S * 0.85)
+        stripe_r = QRectF(-S, -S, S*2, sh)
+        sp = QPainterPath()
+        sp.addRoundedRect(stripe_r, 6, 6)
+        sp2 = QPainterPath()
+        sp2.addRect(QRectF(-S, -S+sh//2, S*2, sh//2))
+        combined = sp.united(sp2)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(stripe))
+        p.fillPath(combined, QBrush(stripe))
+
+        # Status label in stripe
+        p.setPen(QPen(qc("white")))
+        sf = QFont("Segoe UI", 8); sf.setBold(True); p.setFont(sf)
+        p.drawText(QRectF(-S, -S, S*2, sh),
+                   Qt.AlignmentFlag.AlignCenter, status)
+
+        # Icon
+        p.setPen(QPen(stripe))
+        icon_f = QFont("Segoe UI", 16); p.setFont(icon_f)
+        p.drawText(QRectF(-S, -S+sh, S*2, S*2-sh),
+                   Qt.AlignmentFlag.AlignCenter, icon)
+
+        # Name label above marker
+        p.setPen(QPen(qc(GOLD)))
+        lf = QFont("Segoe UI", 8); lf.setBold(True); p.setFont(lf)
+        name = self.item["name"]
+        p.drawText(QRectF(-60, -S-36, 120, 26),
+                   Qt.AlignmentFlag.AlignCenter, name)
+
+        # Position sub-label below
+        sub = self.item.get("deck", self.item.get("position",""))
+        if sub:
+            p.setPen(QPen(qc(TM)))
+            sf3 = QFont("Segoe UI", 7); p.setFont(sf3)
+            p.drawText(QRectF(-60, S+4, 120, 16),
+                       Qt.AlignmentFlag.AlignCenter, sub)
+
+        p.setOpacity(1.0)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            key = "open" if self.kind=="door" else "deployed"
+            self.item[key] = not self.item.get(key, False)
+            self.app.cfg.save()
+            self._flash = True
+            self.update()
+            QTimer.singleShot(150, self._end_flash)
+            self.app.on_item_toggled()
+
+    def _end_flash(self):
+        self._flash = False; self.update()
+
+    def hoverEnterEvent(self, e): self._hovered = True;  self.update()
+    def hoverLeaveEvent(self, e): self._hovered = False; self.update()
+    def refresh(self):            self.update()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PLACEMENT VIEW  — subclass so mousePressEvent is overridden safely
+# ══════════════════════════════════════════════════════════════════════════════
+class PlacementView(QGraphicsView):
+    """QGraphicsView subclass used in GAPlacementDialog.
+    Forwards click coordinates to the dialog via a callback."""
+
+    def __init__(self, scene, on_click, parent=None):
+        super().__init__(scene, parent)
+        self._on_click = on_click
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._on_click(event)
+        else:
+            super().mousePressEvent(event)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# GA PLACEMENT DIALOG
+# ══════════════════════════════════════════════════════════════════════════════
+class GAPlacementDialog(QDialog):
+    """
+    Full-screen dialog for placing door/platform markers on the GA schematic.
+    Uses exec() — caller must not call show/showMaximized separately.
+    """
+
+    def __init__(self, cfg: Config, on_done=None, parent=None):
+        super().__init__(parent)
+        self.cfg        = cfg
+        self.on_done    = on_done
+        self._selected  = None          # ("door"|"platform", id)
+        self._markers   = {}            # key → (rel_x, rel_y)
+        self._scene     = QGraphicsScene(self)
+        self._dot_items = {}
+        self._img_rect  = QRectF(0, 0, 900, 550)
+        self._list_btns = {}
+        self._pix_item  = None
+
+        # Load any existing marker positions
+        for k, v in cfg.d.get("door_markers", {}).items():
+            try:
+                self._markers[("door", int(k))] = (float(v["x"]), float(v["y"]))
+            except Exception:
+                pass
+        for k, v in cfg.d.get("platform_markers", {}).items():
+            try:
+                self._markers[("platform", int(k))] = (float(v["x"]), float(v["y"]))
+            except Exception:
+                pass
+
+        self.setWindowTitle("Place Doors & Platforms on GA Schematic")
+        self.setStyleSheet(QSS)
+        self.setWindowState(Qt.WindowState.WindowMaximized)
+        self.setModal(True)
+
+        self._build_ui()
+        self._load_scene()
+
+    # ── Build the UI layout ───────────────────────────────────────────────────
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # Header bar
+        hdr = QWidget()
+        hdr.setFixedHeight(56)
+        hdr.setStyleSheet(f"background:{BG3};")
+        hl = QHBoxLayout(hdr)
+        hl.setContentsMargins(20, 0, 16, 0)
+        hl.addWidget(label("📐  PLACE DOORS & PLATFORMS", 12, True, GOLD))
+        hl.addSpacing(20)
+        hl.addWidget(label("Select an item from the list, then click on the plan", 9, False, TM))
+        hl.addStretch()
+
+        clr_btn = QPushButton("↺  Clear All")
+        sav_btn = QPushButton("✓  Save Placements")
+        clr_btn.setProperty("action", "danger")
+        sav_btn.setProperty("action", "primary")
+        clr_btn.setFixedHeight(36)
+        sav_btn.setFixedHeight(36)
+        clr_btn.clicked.connect(self._clear)
+        sav_btn.clicked.connect(self._save)
+        hl.addWidget(clr_btn)
+        hl.addSpacing(6)
+        hl.addWidget(sav_btn)
+        root.addWidget(hdr)
+        root.addWidget(divider())
+
+        # Main body: canvas on left, item list on right
+        splitter = QWidget()
+        splitter.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        sl = QHBoxLayout(splitter)
+        sl.setContentsMargins(0, 0, 0, 0)
+        sl.setSpacing(0)
+
+        # Graphics view
+        self._view = PlacementView(self._scene, self._on_canvas_click)
+        self._view.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self._view.setDragMode(QGraphicsView.DragMode.NoDrag)
+        self._view.setStyleSheet(f"background:{BG};border:none;")
+        self._view.setCursor(QCursor(Qt.CursorShape.CrossCursor))
+        self._view.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        sl.addWidget(self._view, 1)
+
+        sl.addWidget(vdivider())
+
+        # Right panel – item list
+        rp = QWidget()
+        rp.setFixedWidth(270)
+        rp.setStyleSheet(f"background:{BG2};")
+        rl = QVBoxLayout(rp)
+        rl.setContentsMargins(12, 14, 12, 14)
+        rl.setSpacing(6)
+        rl.addWidget(label("ITEMS TO PLACE", 10, True, GOLD))
+        rl.addWidget(label("1. Click an item below", 8, False, TM))
+        rl.addWidget(label("2. Click on the plan to place it", 8, False, TM))
+        rl.addWidget(divider())
+        rl.addSpacing(4)
+
+        # Scroll area for the item buttons
+        scroll_inner = QWidget()
+        scroll_inner.setStyleSheet(f"background:{BG2};")
+        self._item_layout = QVBoxLayout(scroll_inner)
+        self._item_layout.setContentsMargins(0, 0, 0, 0)
+        self._item_layout.setSpacing(4)
+
+        self._item_layout.addWidget(label("SHELL DOORS", 9, True, GOLD))
+        for door in self.cfg.d.get("shell_doors", []):
+            self._make_item_btn("door", door["id"], door["name"])
+
+        self._item_layout.addSpacing(8)
+        self._item_layout.addWidget(label("PLATFORMS", 9, True, GOLD))
+        for plat in self.cfg.d.get("platforms", []):
+            self._make_item_btn("platform", plat["id"], plat["name"])
+
+        self._item_layout.addStretch()
+
+        sa = QScrollArea()
+        sa.setWidgetResizable(True)
+        sa.setWidget(scroll_inner)
+        sa.setStyleSheet(f"QScrollArea{{background:{BG2};border:none;}}")
+        rl.addWidget(sa, 1)
+        sl.addWidget(rp)
+
+        root.addWidget(splitter, 1)
+
+    def _make_item_btn(self, kind, item_id, name):
+        key     = (kind, item_id)
+        placed  = key in self._markers
+        prefix  = "✓  " if placed else "○  "
+        col_txt = GREEN if placed else TM
+        col_bg  = "#1a2a1a" if placed else BG3
+        col_bd  = G_BD if placed else BD
+
+        btn = QPushButton(prefix + name)
+        btn.setCheckable(True)
+        btn.setFixedHeight(36)
+        btn.setStyleSheet(
+            f"QPushButton{{background:{col_bg};border:1px solid {col_bd};"
+            f"border-radius:6px;padding:4px 12px;color:{col_txt};"
+            f"text-align:left;font-size:9pt;}}"
+            f"QPushButton:checked{{background:{BLUE_D};border-color:{BLUE};color:{TH};}}"
+            f"QPushButton:hover{{background:{BG4};color:{TH};}}"
+        )
+        btn.clicked.connect(lambda checked, k=key: self._select_item(k))
+        self._item_layout.addWidget(btn)
+        self._list_btns[key] = btn
+
+    # ── Load image into scene ─────────────────────────────────────────────────
+    def _load_scene(self):
+        self._scene.clear()
+        self._dot_items.clear()
+        self._pix_item = None
+
+        path = self.cfg.d.get("ga_image_path", "")
+        loaded = False
+
+        if path and os.path.exists(path):
+            pix = self._load_pixmap(path)
+            if pix and not pix.isNull():
+                self._pix_item = self._scene.addPixmap(pix)
+                self._img_rect = QRectF(0, 0, pix.width(), pix.height())
+                self._scene.setSceneRect(self._img_rect)
+                # Defer fitInView until the widget has a real size
+                QTimer.singleShot(50, self._fit_view)
+                loaded = True
+
+        if not loaded:
+            self._img_rect = QRectF(40, 60, 820, 460)
+            self._scene.setSceneRect(QRectF(0, 0, 900, 580))
+            self._scene.addRect(
+                self._img_rect,
+                QPen(qc(BD), 2, Qt.PenStyle.DashLine),
+                QBrush(qc(BG3))
+            )
+            t = self._scene.addText(
+                "No GA image uploaded\n\nYou can still click here to assign approximate positions"
+            )
+            t.setDefaultTextColor(qc(TM))
+            t.setFont(QFont("Segoe UI", 13))
+            br = t.boundingRect()
+            t.setPos(460 - br.width() / 2, 260 - br.height() / 2)
+            QTimer.singleShot(50, self._fit_view)
+
+        self._redraw_dots()
+
+    def _load_pixmap(self, path):
+        """Try PIL first, then Qt native. Returns QPixmap or None."""
+        if PIL_AVAILABLE:
+            try:
+                img  = PILImage.open(path).convert("RGBA")
+                data = img.tobytes("raw", "RGBA")
+                qi   = QImage(data, img.width, img.height,
+                              img.width * 4, QImage.Format.Format_RGBA8888)
+                return QPixmap.fromImage(qi)
+            except Exception:
+                pass
+        # Qt native (works for PNG, BMP, GIF natively)
+        try:
+            pix = QPixmap(path)
+            if not pix.isNull():
+                return pix
+        except Exception:
+            pass
+        return None
+
+    def _fit_view(self):
+        """Fit the scene into the view — safe to call after resize."""
+        try:
+            self._view.fitInView(self._scene.sceneRect(),
+                                  Qt.AspectRatioMode.KeepAspectRatio)
+        except Exception:
+            pass
+
+    # ── Item selection ────────────────────────────────────────────────────────
+    def _select_item(self, key):
+        # Deselect previous
+        if self._selected and self._selected in self._list_btns:
+            self._list_btns[self._selected].setChecked(False)
+        self._selected = key
+        btn = self._list_btns.get(key)
+        if btn:
+            btn.setChecked(True)
+
+    # ── Canvas click ──────────────────────────────────────────────────────────
+    def _on_canvas_click(self, event):
+        if self._selected is None:
+            return
+        scene_pt = self._view.mapToScene(event.pos())
+        ir  = self._img_rect
+        rx  = max(0.0, min(1.0, (scene_pt.x() - ir.x()) / max(ir.width(),  1)))
+        ry  = max(0.0, min(1.0, (scene_pt.y() - ir.y()) / max(ir.height(), 1)))
+        self._markers[self._selected] = (rx, ry)
+
+        # Mark the button as placed
+        btn = self._list_btns.get(self._selected)
+        if btn:
+            kind = self._selected[0]
+            col  = GREEN if kind == "door" else BLUE
+            bd   = G_BD  if kind == "door" else BLUE_D
+            btn.setText("✓  " + btn.text().lstrip("✓○ ").strip())
+            btn.setStyleSheet(
+                f"QPushButton{{background:#1a2a1a;border:1px solid {bd};"
+                f"border-radius:6px;padding:4px 12px;color:{col};"
+                f"text-align:left;font-size:9pt;}}"
+                f"QPushButton:checked{{background:{BLUE_D};border-color:{BLUE};color:{TH};}}"
+                f"QPushButton:hover{{background:{BG4};color:{TH};}}"
+            )
+
+        self._redraw_dots()
+
+    # ── Dot overlay ───────────────────────────────────────────────────────────
+    def _redraw_dots(self):
+        # Remove old dots
+        for item in list(self._dot_items.values()):
+            try:
+                self._scene.removeItem(item)
+            except Exception:
+                pass
+        self._dot_items.clear()
+
+        names = {("door", d["id"]): d["name"]
+                 for d in self.cfg.d.get("shell_doors", [])}
+        names.update({("platform", p["id"]): p["name"]
+                      for p in self.cfg.d.get("platforms", [])})
+
+        ir = self._img_rect
+        for key, (rx, ry) in self._markers.items():
+            kind = key[0]
+            px   = ir.x() + rx * ir.width()
+            py   = ir.y() + ry * ir.height()
+            r    = 18 if key != self._selected else 22
+            col  = qc(GREEN) if kind == "door" else qc(BLUE)
+
+            dot = self._scene.addEllipse(
+                px - r, py - r, r * 2, r * 2,
+                QPen(qc("white"), 2), QBrush(col)
+            )
+            self._dot_items[key] = dot
+
+            name = names.get(key, "")
+            if name:
+                txt = self._scene.addText(name)
+                txt.setDefaultTextColor(qc(GOLD))
+                txt.setFont(QFont("Segoe UI", 8))
+                txt.setPos(px - 40, py - r - 20)
+
+    # ── Clear / Save ──────────────────────────────────────────────────────────
+    def _clear(self):
+        reply = QMessageBox.question(
+            self, "Clear Markers", "Remove all placed markers?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self._markers.clear()
+            # Reset button labels
+            for key, btn in self._list_btns.items():
+                kind = key[0]
+                col  = TM
+                txt  = btn.text().lstrip("✓○ ").strip()
+                btn.setText("○  " + txt)
+                btn.setChecked(False)
+                btn.setStyleSheet(
+                    f"QPushButton{{background:{BG3};border:1px solid {BD};"
+                    f"border-radius:6px;padding:4px 12px;color:{col};"
+                    f"text-align:left;font-size:9pt;}}"
+                    f"QPushButton:checked{{background:{BLUE_D};border-color:{BLUE};color:{TH};}}"
+                    f"QPushButton:hover{{background:{BG4};color:{TH};}}"
+                )
+            self._redraw_dots()
+
+    def _save(self):
+        dm = {}
+        pm = {}
+        for (kind, iid), (rx, ry) in self._markers.items():
+            if kind == "door":
+                dm[str(iid)] = {"x": rx, "y": ry}
+            else:
+                pm[str(iid)] = {"x": rx, "y": ry}
+
+        self.cfg.d["door_markers"]     = dm
+        self.cfg.d["platform_markers"] = pm
+        self.cfg.save()
+
+        if self.on_done:
+            self.on_done()
+
+        QMessageBox.information(
+            self, "Positions Saved",
+            f"{len(dm)} door(s) and {len(pm)} platform(s) placed.\n\n"
+            "The Schematics → GA tab now shows live status overlays."
+        )
+        self.accept()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# FORM DIALOG  (shared for tender runs + operations)
+# ══════════════════════════════════════════════════════════════════════════════
+class FormDialog(QDialog):
+    """
+    fields = [(label, key, default, widget_type), ...]
+    widget_type: "entry" | "text" | "combo:opt1,opt2,..."
+    """
+    saved = pyqtSignal(dict)
+
+    def __init__(self, title, fields, data=None, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setStyleSheet(QSS)
+        self.setMinimumSize(480, 300)
+        self._data  = data or {}
+        self._vars  = {}
+        self._build(title, fields)
+        self.adjustSize()
+
+    def _build(self, title, fields):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0,0,0,0)
+        root.setSpacing(0)
+
+        # Title bar
+        tb = QWidget(); tb.setFixedHeight(52)
+        tb.setStyleSheet(f"background:{BG3};")
+        tl = QHBoxLayout(tb); tl.setContentsMargins(20,0,16,0)
+        tl.addWidget(label(title, 12, True, GOLD))
+        root.addWidget(tb)
+        root.addWidget(divider())
+
+        # Scrollable body
+        body = QWidget()
+        body.setStyleSheet(f"background:{BG2};")
+        bl = QVBoxLayout(body); bl.setContentsMargins(24,16,24,16); bl.setSpacing(10)
+
+        for lbl_text, key, default, wtype in fields:
+            row = QWidget(); rl = QHBoxLayout(row); rl.setContentsMargins(0,0,0,0)
+            rl.addWidget(label(lbl_text,9,False,TM))
+            rl.itemAt(0).widget().setFixedWidth(160)
+            val = self._data.get(key, default)
+
+            if wtype == "entry":
+                w = QLineEdit(str(val)); self._vars[key] = w
+            elif wtype == "text":
+                w = QTextEdit(); w.setPlainText(str(val)); w.setFixedHeight(72)
+                self._vars[key] = w
+            elif wtype.startswith("combo:"):
+                opts = wtype.split(":",1)[1].split(",")
+                w = QComboBox()
+                for o in opts: w.addItem(o)
+                idx = opts.index(str(val)) if str(val) in opts else 0
+                w.setCurrentIndex(idx)
+                self._vars[key] = w
+            else:
+                w = QLineEdit(str(val)); self._vars[key] = w
+
+            rl.addWidget(w)
+            bl.addWidget(row)
+
+        sc = make_scroll(body, BG2)
+        root.addWidget(sc, 1)
+
+        root.addWidget(divider())
+        btn_row = QWidget(); btn_row.setStyleSheet(f"background:{BG2};")
+        brl = QHBoxLayout(btn_row); brl.setContentsMargins(24,12,24,12)
+        cancel = QPushButton("Cancel"); cancel.clicked.connect(self.reject)
+        save   = QPushButton("Save  ✓"); save.setProperty("action","primary")
+        save.clicked.connect(self._save)
+        brl.addWidget(cancel); brl.addStretch(); brl.addWidget(save)
+        root.addWidget(btn_row)
+
+    def _save(self):
+        result = {}
+        for k, w in self._vars.items():
+            if isinstance(w, QTextEdit):    result[k] = w.toPlainText().strip()
+            elif isinstance(w, QComboBox):  result[k] = w.currentText()
+            else:                           result[k] = w.text().strip()
+        result.update({k:v for k,v in self._data.items() if k not in result})
+        self.saved.emit(result)
+        self.accept()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# DASHBOARD TAB
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def _clear(widget):
+    """Detach all children from widget and destroy its layout cleanly."""
+    lo = widget.layout()
+    if lo is None:
+        return
+    while lo.count():
+        item = lo.takeAt(0)
+        child = item.widget()
+        if child:
+            child.setParent(None)
+            child.deleteLater()
+    ghost = QWidget()
+    ghost.setLayout(lo)
+
+
+def _badge(text, color, bg, border):
+    """Small coloured status badge label."""
+    l = QLabel(text)
+    l.setFont(qf("Segoe UI", 8, True))
+    l.setStyleSheet(
+        f"color:{color};background:{bg};border:1px solid {border};"
+        f"border-radius:4px;padding:3px 8px;"
+    )
+    l.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+    l.setMaximumHeight(22)
+    return l
+
+
+def _pill(text, color, bg, border, dot_color):
+    """Compact pill with a status dot — used in Zone 4 grid."""
+    w = QWidget()
+    w.setStyleSheet(
+        f"background:{bg};border:1px solid {border};"
+        f"border-radius:4px;"
+    )
+    wl = QHBoxLayout(w); wl.setContentsMargins(6, 3, 8, 3); wl.setSpacing(5)
+    dot = QLabel()
+    dot.setFixedSize(7, 7)
+    dot.setStyleSheet(
+        f"background:{dot_color};border-radius:3px;border:none;"
+    )
+    txt = QLabel(text)
+    txt.setFont(qf("Segoe UI", 8, False))
+    txt.setStyleSheet(f"color:{color};background:transparent;border:none;")
+    wl.addWidget(dot); wl.addWidget(txt)
+    w.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+    return w
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# DASHBOARD TAB  v4.0
+# ══════════════════════════════════════════════════════════════════════════════
+class DashboardTab(QWidget):
+    def __init__(self, app, parent=None):
+        super().__init__(parent)
+        self.app = app
+        self.setStyleSheet(f"background:{BG};")
+        self._build()
+
+    def _build(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 12, 14, 10)
+        root.setSpacing(10)
+
+        # ── Zone 1: Critical status banner ───────────────────────────────────
+        self._z1 = QWidget()
+        self._z1.setFixedHeight(52)
+        root.addWidget(self._z1)
+
+        # ── Zone 2: Situational — voyage | weather | people (3 equal cols) ──
+        z2 = QWidget()
+        z2l = QHBoxLayout(z2); z2l.setContentsMargins(0,0,0,0); z2l.setSpacing(10)
+        self._voyage_card = Card(BG2, BD); self._voyage_card.setMaximumHeight(175); z2l.addWidget(self._voyage_card, 1)
+        self._wx_card     = Card(BG2, BD); self._wx_card.setMaximumHeight(175);     z2l.addWidget(self._wx_card, 1)
+        self._people_card = Card(BG2, BD); self._people_card.setMaximumHeight(175); z2l.addWidget(self._people_card, 1)
+        root.addWidget(z2, 3)
+
+        # ── Zone 3: Active work — operations | tender runs (resizable) ───────
+        self._z3_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._z3_splitter.setHandleWidth(6)
+        self._z3_splitter.setStyleSheet(
+            f"QSplitter::handle {{ background: {BD}; border-radius: 3px; }}"
+            f"QSplitter::handle:hover {{ background: {GOLD}; }}"
+        )
+        self._ops_card  = Card(BG2, BD)
+        self._runs_card = Card(BG2, BD)
+        self._z3_splitter.addWidget(self._ops_card)
+        self._z3_splitter.addWidget(self._runs_card)
+        self._z3_splitter.setSizes([500, 500])
+        root.addWidget(self._z3_splitter, 4)
+
+        # ── Zone 4: Tender status cards ──────────────────────────────────────
+        self._z4 = Card(BG2, BD)
+        self._z4.setMinimumHeight(110)
+        self._z4.setMaximumHeight(150)
+        root.addWidget(self._z4, 1)
+
+        self._refresh_all()
+
+    # ── Master refresh ────────────────────────────────────────────────────────
+    def _refresh_all(self):
+        self._build_banner()
+        self._build_voyage()
+        self._build_weather()
+        self._build_people()
+        self._build_operations()
+        self._build_run_preview()
+        self._build_tender_status()
+
+    def refresh(self):       self._refresh_all()
+    def on_wx(self, _):      self._build_weather()
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Zone 1 — Critical banner
+    # ─────────────────────────────────────────────────────────────────────────
+    def _build_banner(self):
+        _clear(self._z1)
+        doors  = self.app.cfg.d.get("shell_doors", [])
+        plats  = self.app.cfg.d.get("platforms", [])
+        open_d = [d for d in doors if d.get("open")]
+        dep_p  = [p for p in plats if p.get("deployed")]
+
+        any_issue = open_d or dep_p
+
+        # Colours
+        bg_col = R_BG  if open_d  else A_BG if dep_p else G_BG
+        bd_col = R_BD  if open_d  else A_BD if dep_p else G_BD
+        tx_col = RED   if open_d  else AMBER if dep_p else GREEN
+
+        self._z1.setStyleSheet(
+            f"background:{bg_col};border:1px solid {bd_col};border-radius:8px;"
+        )
+
+        bl = QHBoxLayout(self._z1)
+        bl.setContentsMargins(18, 0, 14, 0)
+        bl.setSpacing(12)
+
+        # Status icon + text
+        if not any_issue:
+            dot = label("●", 14, True, GREEN)
+            bl.addWidget(dot)
+            lbl = label("All doors closed  ·  All platforms stowed", 11, True, GREEN)
+            lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+            bl.addWidget(lbl)
+        else:
+            dot = label("●", 14, True, tx_col)
+            bl.addWidget(dot)
+            parts = []
+            if open_d:
+                names = ",  ".join(d["name"] for d in open_d[:4])
+                extra = f"  +{len(open_d)-4} more" if len(open_d) > 4 else ""
+                parts.append(f"Open: {names}{extra}")
+            if dep_p:
+                names = ",  ".join(p["name"] for p in dep_p[:3])
+                extra = f"  +{len(dep_p)-3} more" if len(dep_p) > 3 else ""
+                parts.append(f"Deployed: {names}{extra}")
+            lbl = label("  ·  ".join(parts), 10, True, tx_col)
+            lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+            lbl.setWordWrap(False)
+            bl.addWidget(lbl)
+
+        bl.addStretch()
+
+        # Badge pills for counts
+        if open_d:
+            pill = _badge(f"⚠  {len(open_d)} door{'s' if len(open_d)!=1 else ''} open",
+                          RED, R_BG, R_BD)
+            bl.addWidget(pill)
+        if dep_p:
+            pill = _badge(f"⤢  {len(dep_p)} platform{'s' if len(dep_p)!=1 else ''} deployed",
+                          AMBER, A_BG, A_BD)
+            bl.addWidget(pill)
+
+        # Close All for Sea button — always visible
+        sea_btn = QPushButton("⚓  Close All for Sea")
+        sea_btn.setFixedHeight(34)
+        sea_btn.setMaximumWidth(200)
+        sea_btn.setStyleSheet(
+            f"QPushButton{{background:{GOLD_D};border:1px solid {GOLD};"
+            f"border-radius:6px;padding:4px 10px;color:{GOLD};font-size:9pt;font-weight:bold;}}"
+            f"QPushButton:hover{{background:{GOLD};color:{BG};}}"
+            f"QPushButton:pressed{{background:{GOLD_D};}}"
+        )
+        sea_btn.clicked.connect(self._close_all_for_sea)
+        bl.addSpacing(8)
+        bl.addWidget(sea_btn)
+
+    def _close_all_for_sea(self):
+        doors = self.app.cfg.d.get("shell_doors", [])
+        plats = self.app.cfg.d.get("platforms", [])
+        open_d = sum(1 for d in doors if d.get("open"))
+        dep_p  = sum(1 for p in plats if p.get("deployed"))
+
+        summary_parts = []
+        if open_d: summary_parts.append(f"{open_d} door{'s' if open_d!=1 else ''}")
+        if dep_p:  summary_parts.append(f"{dep_p} platform{'s' if dep_p!=1 else ''}")
+
+        if not summary_parts:
+            QMessageBox.information(self.window(), "All Secure",
+                "All doors are already closed and all platforms stowed.")
+            return
+
+        reply = QMessageBox.question(
+            self.window(),
+            "Close All for Sea",
+            f"This will close and secure:\n\n"
+            f"  •  {open_d} shell door{'s' if open_d!=1 else ''}\n"
+            f"  •  {dep_p} platform{'s' if dep_p!=1 else ''}\n\n"
+            "Confirm close all for sea?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        for d in doors: d["open"]     = False
+        for p in plats: p["deployed"] = False
+        self.app.cfg.save()
+
+        self.app.refresh_dashboard()
+        self.app.refresh_ga()
+        if "doors" in self.app.tabs:
+            self.app.tabs["doors"].refresh()
+
+        changed = "  ·  ".join(summary_parts)
+        QMessageBox.information(self.window(), "Secured for Sea",
+            f"Complete — {changed} secured.\nVessel is closed for sea.")
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Zone 2a — Voyage card
+    # ─────────────────────────────────────────────────────────────────────────
+    def _build_voyage(self):
+        _clear(self._voyage_card)
+        vl = QVBoxLayout(self._voyage_card)
+        vl.setContentsMargins(14, 10, 14, 10); vl.setSpacing(4)
+        voy = self.app.cfg.d["voyage"]
+
+        vl.addWidget(label("VOYAGE", 8, True, GOLD))
+
+        # Status badge
+        status = voy.get("status", "")
+        sc = GREEN if status == "UNDERWAY" else AMBER if status == "AT ANCHOR" else TM
+        vl.addWidget(_badge(status, sc,
+                            G_BG if sc==GREEN else A_BG if sc==AMBER else BG3,
+                            G_BD if sc==GREEN else A_BD if sc==AMBER else BD))
+
+        # Route line — word wrap so long names never overflow
+        cur_loc = label(voy.get("current_location", "—"), 10, True, TH)
+        cur_loc.setWordWrap(True)
+        nxt_loc = label(voy.get("next_location", "—"), 10, True, GOLD)
+        nxt_loc.setWordWrap(True)
+
+        route = QHBoxLayout(); route.setSpacing(4)
+        route.addWidget(cur_loc, 1)
+        route.addWidget(label("→", 10, False, TL))
+        route.addWidget(nxt_loc, 1)
+        vl.addLayout(route)
+
+        vl.addWidget(divider())
+
+        # ETD / ETA side by side
+        times = QHBoxLayout(); times.setSpacing(16)
+        for lbl_t, val in [("ETD", voy.get("etd","—")), ("ETA", voy.get("eta","—"))]:
+            f = QVBoxLayout(); f.setSpacing(1)
+            f.addWidget(label(lbl_t, 8, False, TL))
+            f.addWidget(label(val, 12, True, TH))
+            times.addLayout(f)
+        times.addStretch()
+        vl.addLayout(times)
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Zone 2b — Weather card
+    # ─────────────────────────────────────────────────────────────────────────
+    def _build_weather(self):
+        _clear(self._wx_card)
+        wl = QVBoxLayout(self._wx_card)
+        wl.setContentsMargins(14, 10, 14, 10); wl.setSpacing(3)
+        d   = self.app.weather_data
+        loc = self.app.cfg.get("voyage", "current_location", default="—")
+
+        hdr = QHBoxLayout()
+        hdr.addWidget(label("WEATHER", 8, True, GOLD))
+        hdr.addWidget(label(loc, 8, False, TM))
+        hdr.addStretch()
+        ref = QPushButton("⟳")
+        ref.setFixedSize(22, 22)
+        ref.setStyleSheet(
+            f"QPushButton{{background:{BG3};border:1px solid {BD};"
+            f"border-radius:4px;color:{TEAL};font-size:10pt;padding:0;}}"
+            f"QPushButton:hover{{background:{BG4};}}"
+        )
+        ref.clicked.connect(self.app.fetch_weather)
+        hdr.addWidget(ref)
+        wl.addLayout(hdr)
+
+        # Temp + icon row — reduced sizes so they don't overflow
+        top = QHBoxLayout(); top.setSpacing(8)
+        top.addWidget(label(str(d["icon"]), 20, False, TH))
+        right_v = QVBoxLayout(); right_v.setSpacing(0)
+        right_v.addWidget(label(f"{d['temp']}°C", 16, True, TH))
+        right_v.addWidget(label(d["description"], 8, False, TM))
+        top.addLayout(right_v); top.addStretch()
+        wl.addLayout(top)
+        wl.addWidget(divider())
+
+        # Stats — single column, compact rows
+        items = [
+            ("Wind",       f"{d['wind_dir']}  {d['wind_speed']} kn"),
+            ("Humidity",   f"{d['humidity']}%"),
+            ("Visibility", f"{d['visibility_nm']} nm"),
+            ("Pressure",   f"{d['pressure']} hPa"),
+            ("Sea State",  str(d["sea_state"])),
+        ]
+        for k, v in items:
+            row = QHBoxLayout(); row.setSpacing(4)
+            row.addWidget(label(k, 8, False, TL))
+            row.addStretch()
+            row.addWidget(label(v, 8, True, TH))
+            wl.addLayout(row)
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Zone 2c — People card
+    # ─────────────────────────────────────────────────────────────────────────
+    def _build_people(self):
+        _clear(self._people_card)
+        pl = QVBoxLayout(self._people_card)
+        pl.setContentsMargins(14, 10, 14, 10); pl.setSpacing(4)
+        v = self.app.cfg.d["vessel"]
+        pl.addWidget(label("PEOPLE ABOARD", 8, True, GOLD))
+
+        for lbl_t, cur, mx, col in [
+            ("Guests", v.get("current_guests", 0), v.get("max_guests", 12), BLUE),
+            ("Crew",   v.get("current_crew", 0),   v.get("max_crew", 26),   TEAL),
+        ]:
+            pct = int(cur / max(mx, 1) * 100)
+            row = QHBoxLayout(); row.setSpacing(6)
+            num_lbl = label(str(cur), 18, True, col)
+            row.addWidget(num_lbl)
+            right = QVBoxLayout(); right.setSpacing(0)
+            right.addWidget(label(f"/ {mx}", 8, False, TM))
+            right.addWidget(label(lbl_t, 8, False, TL))
+            row.addLayout(right); row.addStretch()
+            row.addWidget(label(f"{pct}%", 9, True, col))
+
+            bar = QProgressBar()
+            bar.setRange(0, max(mx, 1))
+            bar.setValue(cur)
+            bar.setTextVisible(False)
+            bar.setFixedHeight(4)
+            bar.setStyleSheet(
+                f"QProgressBar{{background:{BG4};border:none;border-radius:2px;}}"
+                f"QProgressBar::chunk{{background:{col};border-radius:2px;}}"
+            )
+            pl.addLayout(row)
+            pl.addWidget(bar)
+            pl.addSpacing(2)
+
+        g_pct = int(v.get("current_guests",0) / max(v.get("max_guests",1),1) * 100)
+        c_pct = int(v.get("current_crew",0)   / max(v.get("max_crew",1),1)   * 100)
+        pl.addWidget(label(f"Guest {g_pct}%  ·  Crew {c_pct}%", 8, False, TL))
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # ─────────────────────────────────────────────────────────────────────────
+    # Zone 3a — Operations
+    # ─────────────────────────────────────────────────────────────────────────
+    def _build_operations(self):
+        _clear(self._ops_card)
+        ol = QVBoxLayout(self._ops_card)
+        ol.setContentsMargins(0, 0, 0, 0); ol.setSpacing(0)
+
+        # Header
+        hdr = QWidget(); hdr.setFixedHeight(40)
+        hdr.setStyleSheet(f"background:{BG3};border-radius:8px 8px 0 0;")
+        hl = QHBoxLayout(hdr); hl.setContentsMargins(14, 0, 10, 0)
+        hl.addWidget(label("ONGOING OPERATIONS", 9, True, GOLD))
+        hl.addStretch()
+        add = QPushButton("+ Add"); add.setFixedHeight(28)
+        add.setProperty("action", "primary"); add.clicked.connect(self._add_op)
+        hl.addWidget(add)
+        ol.addWidget(hdr)
+
+        # Column headings
+        col_hdr = QWidget(); col_hdr.setStyleSheet(f"background:{BG4};")
+        chl = QHBoxLayout(col_hdr); chl.setContentsMargins(0, 0, 0, 0)
+        for txt, stretch in [("Time",1),("Status",2),("Operation",4),("Assigned",2)]:
+            lw = label(txt, 8, True, GOLD)
+            lw.setStyleSheet(f"color:{GOLD};padding:6px 10px;background:{BG4};")
+            chl.addWidget(lw, stretch)
+        ol.addWidget(col_hdr)
+
+        ops = self.app.cfg.d.get("operations", [])
+        SC  = {"Planned": TM, "Ongoing": BLUE, "Complete": GREEN,
+               "On Hold": AMBER, "Cancelled": TL}
+        body = QWidget(); body.setStyleSheet(f"background:{BG2};")
+        bl = QVBoxLayout(body); bl.setContentsMargins(0, 0, 0, 0); bl.setSpacing(0)
+
+        if not ops:
+            empty = label("No operations logged", 9, False, TL)
+            empty.setStyleSheet(f"color:{TL};padding:14px;background:{BG2};")
+            bl.addWidget(empty)
+        else:
+            for i, op in enumerate(ops):
+                bg2 = BG3 if i % 2 else BG2
+                st  = op.get("status", "")
+                row = QWidget(); row.setStyleSheet(f"background:{bg2};")
+                rl  = QHBoxLayout(row); rl.setContentsMargins(0, 0, 0, 0)
+
+                tw = label(op.get("time",""), 9, False, TM)
+                tw.setStyleSheet(f"color:{TM};padding:8px 10px;background:{bg2};")
+                rl.addWidget(tw, 1)
+
+                b = _badge(st, SC.get(st, TM), BG3, BD)
+                bw = QWidget(); bw.setStyleSheet(f"background:{bg2};")
+                bwl = QHBoxLayout(bw); bwl.setContentsMargins(6,2,6,2)
+                bwl.addWidget(b); bwl.addStretch()
+                rl.addWidget(bw, 2)
+
+                nm = label(op.get("operation",""), 9, False, TH)
+                nm.setStyleSheet(f"color:{TH};padding:8px 6px;background:{bg2};")
+                rl.addWidget(nm, 4)
+
+                asgn = label(op.get("assigned",""), 9, False, TM)
+                asgn.setStyleSheet(f"color:{TM};padding:8px 10px;background:{bg2};")
+                rl.addWidget(asgn, 2)
+
+                row.mouseDoubleClickEvent = lambda _, o=op: self._edit_op(o)
+                row.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+                bl.addWidget(row)
+
+        sc = make_scroll(body, BG2); ol.addWidget(sc)
+
+    def _add_op(self):
+        now = datetime.datetime.now().strftime("%H:%M")
+        dlg = FormDialog("Add Operation", [
+            ("Time",       "time",      now,       "entry"),
+            ("Operation",  "operation", "",        "entry"),
+            ("Status",     "status",    "Planned", f"combo:{','.join(OP_STATUS)}"),
+            ("Assigned To","assigned",  "",        "entry"),
+            ("Notes",      "notes",     "",        "text"),
+        ], parent=self.window())
+        dlg.saved.connect(self._save_op); dlg.exec()
+
+    def _edit_op(self, op):
+        dlg = FormDialog("Edit Operation", [
+            ("Time",       "time",      op.get("time",""),      "entry"),
+            ("Operation",  "operation", op.get("operation",""), "entry"),
+            ("Status",     "status",    op.get("status",""),    f"combo:{','.join(OP_STATUS)}"),
+            ("Assigned To","assigned",  op.get("assigned",""),  "entry"),
+            ("Notes",      "notes",     op.get("notes",""),     "text"),
+        ], data=op, parent=self.window())
+        dlg.saved.connect(self._save_op); dlg.exec()
+
+    def _save_op(self, data):
+        ops = self.app.cfg.d.setdefault("operations", [])
+        ex  = next((o for o in ops if o.get("id") == data.get("id")), None)
+        if ex:
+            ex.update(data)
+        else:
+            data["id"] = max((o.get("id", 0) for o in ops), default=0) + 1
+            ops.append(data)
+        self.app.cfg.save(); self._build_operations()
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Zone 3b — Tender runs
+    # ─────────────────────────────────────────────────────────────────────────
+    def _build_run_preview(self):
+        _clear(self._runs_card)
+        rl = QVBoxLayout(self._runs_card)
+        rl.setContentsMargins(0, 0, 0, 0); rl.setSpacing(0)
+
+        hdr = QWidget(); hdr.setFixedHeight(40)
+        hdr.setStyleSheet(f"background:{BG3};border-radius:8px 8px 0 0;")
+        hl = QHBoxLayout(hdr); hl.setContentsMargins(14, 0, 10, 0)
+        hl.addWidget(label("TENDER RUNS", 9, True, GOLD)); hl.addStretch()
+        add = QPushButton("+ Add Run"); add.setFixedHeight(28)
+        add.setProperty("action", "primary")
+        add.clicked.connect(lambda: self.app.tabs["runs"].open_add())
+        hl.addWidget(add)
+        rl.addWidget(hdr)
+
+        runs = self.app.cfg.d.get("tender_runs", [])
+        RC   = RUN_COLORS
+
+        # Split: in-progress first, then upcoming
+        active   = [r for r in runs if r.get("status") in ("Departed","At Destination","Returning")]
+        upcoming = [r for r in runs if r.get("status") in ("Scheduled",)]
+        other    = [r for r in runs if r.get("status") not in
+                    ("Departed","At Destination","Returning","Scheduled")]
+
+        body = QWidget(); body.setStyleSheet(f"background:{BG2};")
+        bl   = QVBoxLayout(body); bl.setContentsMargins(0, 0, 0, 0); bl.setSpacing(0)
+
+        if not runs:
+            empty = label("No tender runs scheduled", 9, False, TL)
+            empty.setStyleSheet(f"color:{TL};padding:14px;background:{BG2};")
+            bl.addWidget(empty)
+        else:
+            # In-progress runs — highlighted cards
+            for run in active:
+                st = run.get("status","")
+                card = QWidget()
+                card.setStyleSheet(
+                    f"background:{BLUE_D};border-left:3px solid {BLUE};"
+                    f"margin:4px 6px 0 6px;border-radius:0 4px 4px 0;"
+                )
+                cl = QVBoxLayout(card); cl.setContentsMargins(10, 7, 10, 7); cl.setSpacing(2)
+                top_row = QHBoxLayout()
+                top_row.addWidget(label(run.get("guest",""), 10, True, TH))
+                top_row.addStretch()
+                top_row.addWidget(_badge(st, RC.get(st,TM), BG3, BD))
+                cl.addLayout(top_row)
+                detail = (f"{run.get('tender','')}  ·  {run.get('destination','')}  ·  "
+                          f"dep {run.get('depart','')}  ·  ETA {run.get('eta','')}")
+                cl.addWidget(label(detail, 8, False, TM))
+                bl.addWidget(card)
+
+            # Upcoming — compact rows
+            if upcoming or other:
+                sep = QWidget(); sep.setFixedHeight(1)
+                sep.setStyleSheet(f"background:{BG4};margin:4px 0;")
+                bl.addWidget(sep)
+
+            for i, run in enumerate(upcoming + other[:4]):
+                bg2 = BG3 if i % 2 else BG2
+                st  = run.get("status","")
+                row = QWidget(); row.setStyleSheet(f"background:{bg2};")
+                rll = QHBoxLayout(row); rll.setContentsMargins(10, 0, 10, 0)
+
+                tw = label(run.get("depart",""), 9, False, TM)
+                tw.setStyleSheet(f"color:{TM};padding:7px 8px 7px 0;background:{bg2};")
+                tw.setFixedWidth(42); rll.addWidget(tw)
+
+                gl = label(run.get("guest",""), 9, False, TH)
+                gl.setStyleSheet(f"color:{TH};padding:7px 4px;background:{bg2};")
+                rll.addWidget(gl, 1)
+
+                dl = label(run.get("destination",""), 9, False, TM)
+                dl.setStyleSheet(f"color:{TM};padding:7px 8px;background:{bg2};")
+                rll.addWidget(dl)
+
+                rll.addWidget(_badge(st, RC.get(st,TM), BG3, BD))
+                bl.addWidget(row)
+
+        sc = make_scroll(body, BG2); rl.addWidget(sc)
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Zone 4 — Tender status cards
+    # ─────────────────────────────────────────────────────────────────────────
+
+    # Activities available in the dropdown
+    def _tender_activities(self):
+        """Return the current activity list from config, with built-in fallback."""
+        acts = self.app.cfg.d.get("tender_activities", [])
+        return acts if acts else [
+            "Stowed","Operational","Guest Transfer","Provisioning Run",
+            "Crew Transfer","Maintenance","Fuelling","Water Sports",
+            "Shore Excursion","On Passage",
+        ]
+
+    def _build_tender_status(self):
+        _clear(self._z4)
+        tenders = self.app.cfg.d.get("tenders", [])
+
+        outer = QHBoxLayout(self._z4)
+        outer.setContentsMargins(10, 8, 10, 8)
+        outer.setSpacing(10)
+
+        # Section label
+        lbl_w = label("TENDERS", 8, True, GOLD)
+        lbl_w.setFixedWidth(58)
+        outer.addWidget(lbl_w)
+
+        if not tenders:
+            outer.addWidget(label("No tenders configured — add in Settings", 9, False, TL))
+            outer.addStretch()
+            return
+
+        for tender in tenders:
+            # Ensure new fields exist for older saved configs
+            if "operational" not in tender: tender["operational"] = False
+            if "activity"    not in tender: tender["activity"]    = "Stowed"
+
+            is_op = tender.get("operational", False)
+
+            # Card container
+            card = QWidget()
+            card.setStyleSheet(
+                f"background:{G_BG if is_op else BG3};"
+                f"border:1px solid {G_BD if is_op else BD};"
+                f"border-radius:7px;"
+            )
+            card.setSizePolicy(
+                QSizePolicy.Policy.Expanding,
+                QSizePolicy.Policy.Preferred
+            )
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(10, 7, 10, 7)
+            cl.setSpacing(5)
+
+            # Row 1: name + type
+            name_row = QHBoxLayout(); name_row.setSpacing(6)
+            name_lbl = label(tender["name"], 10, True, TEAL if is_op else TH)
+            name_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+            name_row.addWidget(name_lbl)
+            type_lbl = label(tender.get("type",""), 7, False, TL)
+            type_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            name_row.addWidget(type_lbl)
+            cl.addLayout(name_row)
+
+            # Row 2: toggle button + activity dropdown
+            ctrl_row = QHBoxLayout(); ctrl_row.setSpacing(6)
+
+            # Toggle button
+            tog = QPushButton("● Operational" if is_op else "○ Stowed")
+            tog.setFixedHeight(26)
+            tog.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+            tog.setStyleSheet(
+                f"QPushButton{{background:{G_BG if is_op else BG4};"
+                f"border:1px solid {G_BD if is_op else BD};"
+                f"border-radius:5px;padding:2px 8px;"
+                f"color:{GREEN if is_op else TM};}}"
+                f"QPushButton:hover{{background:{G_BG if is_op else BG5};}}"
+            )
+            # Capture tender dict by reference
+            def make_toggle(t, c, o):
+                def on_toggle():
+                    t["operational"] = not t.get("operational", False)
+                    # Sync activity label when toggled
+                    if not t["operational"] and t.get("activity") not in ("Stowed", "Maintenance"):
+                        t["activity"] = "Stowed"
+                    self.app.cfg.save()
+                    self._build_tender_status()
+                    o.clicked.disconnect()
+                return on_toggle
+            tog.clicked.connect(make_toggle(tender, card, tog))
+            ctrl_row.addWidget(tog)
+
+            # Activity dropdown
+            combo = QComboBox()
+            combo.setFixedHeight(26)
+            combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            combo.setStyleSheet(
+                f"QComboBox{{background:{BG4};border:1px solid {BD};"
+                f"border-radius:5px;padding:2px 6px;color:{TH};font-size:9pt;}}"
+                f"QComboBox:focus{{border-color:{GOLD};}}"
+                f"QComboBox::drop-down{{border:none;width:20px;}}"
+                f"QComboBox QAbstractItemView{{background:{BG3};color:{TH};"
+                f"selection-background-color:{BLUE_D};}}"
+            )
+            acts = self._tender_activities()
+            for act in acts:
+                combo.addItem(act)
+            cur_act = tender.get("activity", "Stowed")
+            idx = acts.index(cur_act) if cur_act in acts else 0
+            combo.setCurrentIndex(idx)
+
+            def make_activity_handler(t, cb):
+                def on_change(i):
+                    t["activity"] = cb.itemText(i)
+                    # Auto-set operational when a non-stowed activity is chosen
+                    if t["activity"] not in ("Stowed",) and not t.get("operational", False):
+                        t["operational"] = True
+                    elif t["activity"] == "Stowed":
+                        t["operational"] = False
+                    self.app.cfg.save()
+                    self._build_tender_status()
+                return on_change
+            combo.currentIndexChanged.connect(make_activity_handler(tender, combo))
+            ctrl_row.addWidget(combo)
+
+            cl.addLayout(ctrl_row)
+            outer.addWidget(card, 1)
+
+        outer.addStretch(0)
+
+
+class DoorsTab(QWidget):
+    def __init__(self, app, parent=None):
+        super().__init__(parent)
+        self.app = app
+        self.setStyleSheet(f"background:{BG};")
+        self._door_cards = []
+        self._plat_cards = []
+        self._build()
+
+    def _build(self):
+        root = QVBoxLayout(self); root.setContentsMargins(0,0,0,0); root.setSpacing(0)
+
+        # Banner
+        self._banner = QWidget(); self._banner.setMinimumHeight(50); self._banner.setMaximumHeight(60)
+        self._banner_lbl = label("",13,True,GREEN)
+        bl = QHBoxLayout(self._banner); bl.setContentsMargins(24,0,24,0)
+        bl.addWidget(self._banner_lbl)
+        root.addWidget(self._banner)
+        root.addWidget(divider())
+
+        # Two-column grid
+        body = QWidget(); body.setStyleSheet(f"background:{BG};")
+        bol  = QHBoxLayout(body); bol.setContentsMargins(16,14,16,14); bol.setSpacing(16)
+
+        # Doors
+        dp = QWidget(); dp.setStyleSheet(f"background:{BG};")
+        dl = QVBoxLayout(dp); dl.setContentsMargins(0,0,0,0)
+        dl.addWidget(label("SHELL DOORS",10,True,GOLD))
+        self._door_grid_widget = QWidget(); self._door_grid_widget.setStyleSheet(f"background:{BG};")
+        self._door_grid = QGridLayout(self._door_grid_widget)
+        self._door_grid.setSpacing(8)
+        dl.addWidget(self._door_grid_widget); dl.addStretch()
+        bol.addWidget(dp,1)
+
+        bol.addWidget(vdivider())
+
+        # Platforms
+        pp = QWidget(); pp.setStyleSheet(f"background:{BG};")
+        pl = QVBoxLayout(pp); pl.setContentsMargins(0,0,0,0)
+        pl.addWidget(label("PLATFORMS & EQUIPMENT",10,True,GOLD))
+        self._plat_grid_widget = QWidget(); self._plat_grid_widget.setStyleSheet(f"background:{BG};")
+        self._plat_grid = QGridLayout(self._plat_grid_widget)
+        self._plat_grid.setSpacing(8)
+        pl.addWidget(self._plat_grid_widget); pl.addStretch()
+        bol.addWidget(pp,1)
+
+        sc = make_scroll(body); root.addWidget(sc,1)
+        self.rebuild()
+
+    def _on_toggle(self):
+        self.app.cfg.save()
+        self._update_banner()
+        self.app.refresh_dashboard()
+        self.app.refresh_ga()
+
+    def rebuild(self):
+        for g in (self._door_grid, self._plat_grid):
+            while g.count():
+                item = g.takeAt(0)
+                if item.widget(): item.widget().deleteLater()
+        self._door_cards.clear(); self._plat_cards.clear()
+
+        doors = self.app.cfg.d.get("shell_doors",[])
+        cols  = max(2, min(4, int((self.width()-100) / 190))) if self.width() > 100 else 4
+        for i,door in enumerate(doors):
+            c = DoorCard(door,"door"); c.toggled.connect(self._on_toggle)
+            c.setFixedSize(185,145)
+            self._door_grid.addWidget(c, i//cols, i%cols)
+            self._door_cards.append(c)
+
+        plats = self.app.cfg.d.get("platforms",[])
+        for i,plat in enumerate(plats):
+            c = DoorCard(plat,"platform"); c.toggled.connect(self._on_toggle)
+            c.setFixedSize(185,145)
+            self._plat_grid.addWidget(c, i//cols, i%cols)
+            self._plat_cards.append(c)
+
+        self._update_banner()
+
+    def _update_banner(self):
+        doors  = self.app.cfg.d.get("shell_doors",[])
+        plats  = self.app.cfg.d.get("platforms",[])
+        open_d = sum(1 for d in doors if d.get("open"))
+        dep_p  = sum(1 for p in plats if p.get("deployed"))
+        if open_d==0 and dep_p==0:
+            self._banner.setStyleSheet(f"background:{G_BG};")
+            self._banner_lbl.setStyleSheet(f"color:{GREEN};background:transparent;")
+            self._banner_lbl.setText("✓  ALL DOORS CLOSED  ·  ALL PLATFORMS STOWED")
+        else:
+            parts=[]
+            if open_d: parts.append(f"⚠  {open_d} DOOR{'S' if open_d!=1 else ''} OPEN")
+            if dep_p:  parts.append(f"⤢  {dep_p} PLATFORM{'S' if dep_p!=1 else ''} DEPLOYED")
+            self._banner.setStyleSheet(f"background:{R_BG};")
+            self._banner_lbl.setStyleSheet(f"color:{RED};background:transparent;")
+            self._banner_lbl.setText("     ·     ".join(parts))
+
+    def refresh(self):
+        for c in self._door_cards + self._plat_cards: c.refresh()
+        self._update_banner()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.rebuild()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TENDER RUNS TAB
+# ══════════════════════════════════════════════════════════════════════════════
+class TenderRunsTab(QWidget):
+    def __init__(self, app, parent=None):
+        super().__init__(parent)
+        self.app = app
+        self.setStyleSheet(f"background:{BG};")
+        self._build()
+
+    def _build(self):
+        root = QVBoxLayout(self); root.setContentsMargins(0,0,0,0); root.setSpacing(0)
+
+        # Toolbar
+        tb = QWidget(); tb.setFixedHeight(54); tb.setStyleSheet(f"background:{BG3};")
+        tl = QHBoxLayout(tb); tl.setContentsMargins(20,0,12,0)
+        tl.addWidget(label("TENDER RUNS",12,True,GOLD))
+        tl.addStretch()
+        for txt,act,cb in [
+            ("＋  New Run","primary",self.open_add),
+            ("✎  Edit","",self._edit_sel),
+            ("✕  Delete","danger",self._del_sel),
+        ]:
+            b = QPushButton(txt); b.setFixedHeight(34)
+            if act: b.setProperty("action",act)
+            b.clicked.connect(cb); tl.addWidget(b)
+        root.addWidget(tb); root.addWidget(divider())
+
+        # Filter bar
+        fb = QWidget(); fb.setStyleSheet(f"background:{BG2};"); fb.setFixedHeight(44)
+        fl = QHBoxLayout(fb); fl.setContentsMargins(16,0,16,0)
+        fl.addWidget(label("Filter:",9,False,TM))
+        self._filter_btns = {}
+        for s in ["All"]+list(RUN_COLORS.keys()):
+            col = RUN_COLORS.get(s, TH)
+            b   = QPushButton(s); b.setCheckable(True); b.setFixedHeight(30)
+            b.setStyleSheet(f"QPushButton{{background:{BG2};border:1px solid {BD};"
+                            f"border-radius:14px;padding:4px 12px;color:{col};}}"
+                            f"QPushButton:checked{{background:{BLUE_D};border-color:{BLUE};"
+                            f"color:{TH};}}"
+                            f"QPushButton:hover{{background:{BG4};}}")
+            b.clicked.connect(lambda _,ss=s: self._filter(ss))
+            self._filter_btns[s] = b; fl.addWidget(b)
+        fl.addStretch()
+        self._filter_btns["All"].setChecked(True)
+        root.addWidget(fb); root.addWidget(divider())
+
+        # Table
+        cols = ["Guest / Party","Tender","Destination","Depart","ETA","Return","Status","Notes"]
+        widths = [170,120,160,72,72,72,110,220]
+        self._table = QTableWidget(0, len(cols))
+        self._table.setHorizontalHeaderLabels(cols)
+        self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._table.setAlternatingRowColors(True)
+        self._table.setStyleSheet(
+            f"QTableWidget{{alternate-background-color:{BG3};}}")
+        self._table.verticalHeader().setVisible(False)
+        self._table.horizontalHeader().setStretchLastSection(True)
+        self._table.setRowHeight(0, 44)
+        for i,w in enumerate(widths):
+            self._table.setColumnWidth(i,w)
+        self._table.doubleClicked.connect(self._edit_sel)
+        root.addWidget(self._table, 1)
+        self.refresh()
+
+    def refresh(self):
+        self._table.setRowCount(0)
+        runs = self.app.cfg.d.get("tender_runs",[])
+        flt  = next((s for s,b in self._filter_btns.items() if b.isChecked()),"All")
+        if flt != "All": runs = [r for r in runs if r.get("status")==flt]
+        for run in runs:
+            r = self._table.rowCount(); self._table.insertRow(r)
+            self._table.setRowHeight(r, 44)
+            vals=[run.get("guest",""),run.get("tender",""),run.get("destination",""),
+                  run.get("depart",""),run.get("eta",""),run.get("return_time",""),
+                  run.get("status",""),run.get("notes","")]
+            for c,v in enumerate(vals):
+                it = QTableWidgetItem(v or "")
+                it.setData(Qt.ItemDataRole.UserRole, run.get("id"))
+                if c == 6:
+                    it.setForeground(QColor(RUN_COLORS.get(v, TH)))
+                self._table.setItem(r, c, it)
+
+    def _filter(self, status):
+        for s,b in self._filter_btns.items():
+            b.setChecked(s==status)
+        self.refresh()
+
+    def open_add(self):
+        tenders = [t["name"] for t in self.app.cfg.d.get("tenders",[])]
+        t_opts  = ",".join(tenders) if tenders else "Tender 1"
+        now     = datetime.datetime.now().strftime("%H:%M")
+        dlg = FormDialog("⛵  New Tender Run",[
+            ("Guest / Party","guest","","entry"),
+            ("Tender","tender",tenders[0] if tenders else "",f"combo:{t_opts}"),
+            ("Destination","destination","","entry"),
+            ("Departure Time","depart",now,"entry"),
+            ("ETA","eta","","entry"),
+            ("Return Time","return_time","","entry"),
+            ("Status","status","Scheduled",f"combo:{','.join(RUN_STATUS)}"),
+            ("Notes","notes","","text"),
+        ], parent=self.window())
+        dlg.saved.connect(self._save_run); dlg.exec()
+
+    def _edit_sel(self):
+        rows = self._table.selectedItems()
+        if not rows: return
+        rid  = rows[0].data(Qt.ItemDataRole.UserRole)
+        run  = next((r for r in self.app.cfg.d.get("tender_runs",[]) if r.get("id")==rid),None)
+        if not run: return
+        tenders = [t["name"] for t in self.app.cfg.d.get("tenders",[])]
+        t_opts  = ",".join(tenders) if tenders else "Tender 1"
+        dlg = FormDialog("✎  Edit Tender Run",[
+            ("Guest / Party","guest",run.get("guest",""),"entry"),
+            ("Tender","tender",run.get("tender",""),f"combo:{t_opts}"),
+            ("Destination","destination",run.get("destination",""),"entry"),
+            ("Departure Time","depart",run.get("depart",""),"entry"),
+            ("ETA","eta",run.get("eta",""),"entry"),
+            ("Return Time","return_time",run.get("return_time",""),"entry"),
+            ("Status","status",run.get("status",""),f"combo:{','.join(RUN_STATUS)}"),
+            ("Notes","notes",run.get("notes",""),"text"),
+        ], data=run, parent=self.window())
+        dlg.saved.connect(self._save_run); dlg.exec()
+
+    def _del_sel(self):
+        rows = self._table.selectedItems()
+        if not rows: return
+        rid = rows[0].data(Qt.ItemDataRole.UserRole)
+        if QMessageBox.question(self,"Delete","Delete this tender run?",
+            QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No
+        ) != QMessageBox.StandardButton.Yes: return
+        self.app.cfg.d["tender_runs"] = [r for r in self.app.cfg.d.get("tender_runs",[])
+                                          if r.get("id")!=rid]
+        self.app.cfg.save(); self.refresh(); self.app.refresh_dashboard()
+
+    def _sync_tender_from_run(self, run_data):
+        """When a run status changes, sync the matching tender's operational state."""
+        tender_name = run_data.get("tender", "")
+        run_status  = run_data.get("status", "")
+        if not tender_name:
+            return
+        # Map run status → (operational, activity)
+        STATUS_MAP = {
+            "Scheduled":      (False, "Stowed"),
+            "Departed":       (True,  "Guest Transfer"),
+            "At Destination": (True,  "Guest Transfer"),
+            "Returning":      (True,  "Guest Transfer"),
+            "Complete":       (False, "Stowed"),
+            "Cancelled":      (False, "Stowed"),
+        }
+        operational, activity = STATUS_MAP.get(run_status, (False, "Stowed"))
+        tenders = self.app.cfg.d.get("tenders", [])
+        for t in tenders:
+            if t.get("name","").strip().lower() == tender_name.strip().lower():
+                t["operational"] = operational
+                t["activity"]    = activity
+                break
+
+    def _save_run(self, data):
+        runs = self.app.cfg.d.setdefault("tender_runs",[])
+        ex   = next((r for r in runs if r.get("id")==data.get("id")),None)
+        if ex: ex.update(data)
+        else:
+            data["id"] = max((r.get("id",0) for r in runs),default=0)+1
+            runs.append(data)
+        self._sync_tender_from_run(data)
+        self.app.cfg.save(); self.refresh(); self.app.refresh_dashboard()
+
+class _GAGraphicsView(QGraphicsView):
+    """Subclass so wheelEvent is overridden safely (no monkey-patching)."""
+    def wheelEvent(self, e):
+        factor = 1.15 if e.angleDelta().y() > 0 else 1 / 1.15
+        self.scale(factor, factor)
+
+
+class GAView(QWidget):
+    def __init__(self, app, parent=None):
+        super().__init__(parent)
+        self.app    = app
+        self._scene = QGraphicsScene(self)
+        self._items: list = []
+        self._pix_item = None
+
+        root = QVBoxLayout(self); root.setContentsMargins(0,0,0,0); root.setSpacing(0)
+
+        self._view = _GAGraphicsView(self._scene)
+        self._view.setRenderHints(QPainter.RenderHint.Antialiasing |
+                                   QPainter.RenderHint.SmoothPixmapTransform)
+        self._view.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+        self._view.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self._view.setStyleSheet(f"background:{BG};border:none;")
+        root.addWidget(self._view)
+
+        self.redraw()
+
+    def redraw(self):
+        self._scene.clear(); self._items.clear(); self._pix_item = None
+        path = self.app.cfg.d.get("ga_image_path","")
+        W,H  = max(self._view.width(),900), max(self._view.height(),600)
+        img_loaded = False
+
+        if path and os.path.exists(path):
+            pix = None
+            if PIL_AVAILABLE:
+                try:
+                    img  = PILImage.open(path).convert("RGBA")
+                    data = img.tobytes("raw","RGBA")
+                    qimg = QImage(data,img.width,img.height,QImage.Format.Format_RGBA8888)
+                    pix  = QPixmap.fromImage(qimg)
+                except Exception: pass
+            if pix is None and path.lower().endswith(".png"):
+                try: pix = QPixmap(path)
+                except Exception: pass
+            if pix and not pix.isNull():
+                self._pix_item = self._scene.addPixmap(pix)
+                self._scene.setSceneRect(QRectF(0,0,pix.width(),pix.height()))
+                self._view.fitInView(self._scene.sceneRect(),Qt.AspectRatioMode.KeepAspectRatio)
+                self._add_markers(pix.width(), pix.height())
+                img_loaded = True
+
+        if not img_loaded:
+            self._scene.setSceneRect(0,0,W,H)
+            t1 = self._scene.addText("GA Schematic not yet uploaded")
+            t1.setDefaultTextColor(qc(TM)); t1.setFont(QFont("Segoe UI",14))
+            t1.setPos(W//2-180, H//2-30)
+            t2 = self._scene.addText("Upload via  Settings → GA Schematic")
+            t2.setDefaultTextColor(qc(TL)); t2.setFont(QFont("Segoe UI",10))
+            t2.setPos(W//2-160, H//2+10)
+            self._add_markers(W, H)   # still place any existing markers
+
+    def _add_markers(self, iw, ih):
+        doors = {str(d["id"]): d for d in self.app.cfg.d.get("shell_doors",[])}
+        plats = {str(p["id"]): p for p in self.app.cfg.d.get("platforms",[])}
+        dm = self.app.cfg.d.get("door_markers",{})
+        pm = self.app.cfg.d.get("platform_markers",{})
+
+        for did, pos in dm.items():
+            door = doors.get(did)
+            if not door: continue
+            px = pos["x"]*iw; py = pos["y"]*ih
+            item = GAMarkerItem(door,"door",self.app)
+            item.setPos(px, py)
+            self._scene.addItem(item)
+            self._items.append(item)
+
+        for pid, pos in pm.items():
+            plat = plats.get(pid)
+            if not plat: continue
+            px = pos["x"]*iw; py = pos["y"]*ih
+            item = GAMarkerItem(plat,"platform",self.app)
+            item.setPos(px, py)
+            self._scene.addItem(item)
+            self._items.append(item)
+
+        # Legend
+        leg = self._scene.addRect(QRectF(10,10,200,100),
+              QPen(qc(BD),1), QBrush(QColor(11,15,26,200)))
+        items = [
+            (GREEN,"Door — Closed"), (RED,"Door — Open"),
+            (BLUE,"Platform — Stowed"), (AMBER,"Platform — Deployed"),
+        ]
+        for i,(col,text) in enumerate(items):
+            ry = 18+i*20
+            self._scene.addRect(QRectF(18,ry,14,14),
+                QPen(qc(col),2),QBrush(qc(col)))
+            t=self._scene.addText(text)
+            t.setDefaultTextColor(qc(TH)); t.setFont(QFont("Segoe UI",8))
+            t.setPos(38,ry-2)
+
+    def refresh_markers(self):
+        """Only update marker appearance — no full scene rebuild."""
+        for item in self._items:
+            item.refresh()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# SCHEMATICS TAB
+# ══════════════════════════════════════════════════════════════════════════════
+class SchematicsTab(QWidget):
+    def __init__(self, app, parent=None):
+        super().__init__(parent)
+        self.app = app
+        self.setStyleSheet(f"background:{BG};")
+        self._build()
+
+    def _build(self):
+        root = QVBoxLayout(self); root.setContentsMargins(0,0,0,0); root.setSpacing(0)
+
+        # Header strip
+        hdr = QWidget(); hdr.setFixedHeight(50); hdr.setStyleSheet(f"background:{BG3};")
+        hl  = QHBoxLayout(hdr); hl.setContentsMargins(20,0,16,0)
+        hl.addWidget(label("📐  GA SCHEMATIC", 11, True, GOLD))
+        hl.addWidget(label("  Upload your vessel's General Arrangement in Settings", 9, False, TM))
+        hl.addStretch()
+        root.addWidget(hdr); root.addWidget(divider())
+
+        self._ga = GAView(self.app)
+        root.addWidget(self._ga, 1)
+
+    def refresh(self):
+        self._ga.refresh_markers()
+
+    def rebuild_ga(self):
+        self._ga.redraw()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# SETTINGS TAB
+# ══════════════════════════════════════════════════════════════════════════════
+class SettingsTab(QWidget):
+    def __init__(self, app, parent=None):
+        super().__init__(parent)
+        self.app = app; self._vars = {}
+        self.setStyleSheet(f"background:{BG};")
+        self._build()
+
+    def _build(self):
+        root = QVBoxLayout(self); root.setContentsMargins(0,0,0,0); root.setSpacing(0)
+        tb = QWidget(); tb.setFixedHeight(54); tb.setStyleSheet(f"background:{BG3};")
+        tl = QHBoxLayout(tb); tl.setContentsMargins(20,0,14,0)
+        tl.addWidget(label("CONFIGURATION",12,True,GOLD)); tl.addStretch()
+        sav = QPushButton("💾  Save All"); sav.setProperty("action","primary")
+        sav.setFixedHeight(36); sav.clicked.connect(self._save_all)
+        tl.addWidget(sav); root.addWidget(tb); root.addWidget(divider())
+
+        body = QWidget(); body.setStyleSheet(f"background:{BG};")
+        bl   = QVBoxLayout(body); bl.setContentsMargins(28,16,28,28); bl.setSpacing(0)
+
+        self._vessel_fields = self._section(bl,"VESSEL INFORMATION","vessel",[
+            ("Vessel Name","name"),("Flag (emoji)","flag"),
+            ("IMO Number","imo"),("MMSI","mmsi"),
+            ("Call Sign","call_sign"),("Builder","builder"),
+            ("Year Built","year_built"),("Classification","classification"),
+            ("LOA (m)","loa"),("Beam (m)","beam"),
+            ("Draft (m)","draft"),("Max Speed (kn)","max_speed"),
+            ("Range (nm)","range_nm"),("Max Guests","max_guests"),
+            ("Max Crew","max_crew"),("Current Guests","current_guests"),
+            ("Current Crew","current_crew"),
+        ])
+        self._voyage_fields = self._section(bl,"VOYAGE INFORMATION","voyage",[
+            ("Current Location","current_location"),("Next Location","next_location"),
+            ("Vessel Status","status"),("ETD","etd"),("ETA","eta"),
+        ])
+
+        # Weather
+        self._sec_header(bl,"WEATHER")
+        wf = QWidget(); wf.setStyleSheet(f"background:{BG};"); wl2 = QVBoxLayout(wf)
+        wl2.setContentsMargins(0,8,0,16)
+        row1=QHBoxLayout(); row1.addWidget(label("OWM API Key",9,False,TM)); row1.itemAt(0).widget().setFixedWidth(160)
+        self._wx_key=QLineEdit(self.app.cfg.d["weather"].get("api_key","")); self._wx_key.setEchoMode(QLineEdit.EchoMode.Password)
+        row1.addWidget(self._wx_key); wl2.addLayout(row1)
+        self._wx_mock=QCheckBox("Use demo weather data (no key required)")
+        self._wx_mock.setChecked(self.app.cfg.d["weather"].get("use_mock",True)); wl2.addWidget(self._wx_mock)
+        bl.addWidget(wf)
+
+        # GA Schematic
+        self._sec_header(bl,"GENERAL ARRANGEMENT SCHEMATIC")
+        gaf = QWidget(); gaf.setStyleSheet(f"background:{BG};"); gal = QVBoxLayout(gaf)
+        gal.setContentsMargins(0,8,0,16)
+        path = self.app.cfg.d.get("ga_image_path","")
+        self._ga_lbl = label(os.path.basename(path) if path else "No image uploaded",9,False,
+                             TEAL if path else TL)
+        gal.addWidget(self._ga_lbl)
+        gbr = QHBoxLayout()
+        up_btn = QPushButton("⬆  Upload GA Image");  up_btn.clicked.connect(self._upload_ga)
+        pl_btn = QPushButton("📍  Place Doors & Platforms"); pl_btn.setProperty("action","gold")
+        pl_btn.clicked.connect(self._place_markers)
+        gbr.addWidget(up_btn); gbr.addWidget(pl_btn); gbr.addStretch(); gal.addLayout(gbr)
+        gal.addWidget(label("After uploading, click 'Place Doors & Platforms' to assign positions.",8,False,TL))
+        bl.addWidget(gaf)
+
+        # Shell Doors
+        self._sec_header(bl,"SHELL DOORS")
+        self._door_list = QWidget(); self._door_list.setStyleSheet(f"background:{BG};")
+        self._door_list_layout = QVBoxLayout(self._door_list); self._door_list_layout.setContentsMargins(0,4,0,4)
+        bl.addWidget(self._door_list)
+        add_d = QPushButton("＋  Add Shell Door"); add_d.clicked.connect(self._add_door)
+        add_d.setFixedWidth(180); bl.addWidget(add_d); bl.addSpacing(12)
+        self._rebuild_door_list()
+
+        # Platforms
+        self._sec_header(bl,"PLATFORMS & EQUIPMENT")
+        self._plat_list = QWidget(); self._plat_list.setStyleSheet(f"background:{BG};")
+        self._plat_list_layout = QVBoxLayout(self._plat_list); self._plat_list_layout.setContentsMargins(0,4,0,4)
+        bl.addWidget(self._plat_list)
+        add_p = QPushButton("＋  Add Platform"); add_p.clicked.connect(self._add_plat)
+        add_p.setFixedWidth(180); bl.addWidget(add_p); bl.addSpacing(12)
+        self._rebuild_plat_list()
+
+        # Tenders
+        self._sec_header(bl, "TENDERS / WATERCRAFT")
+        self._tend_list = QWidget();
+        self._tend_list.setStyleSheet(f"background:{BG};")
+        self._tend_list_layout = QVBoxLayout(self._tend_list);
+        self._tend_list_layout.setContentsMargins(0, 4, 0, 4)
+        bl.addWidget(self._tend_list)
+        add_t = QPushButton("＋  Add Tender");
+        add_t.clicked.connect(self._add_tender)
+        add_t.setFixedWidth(180);
+        bl.addWidget(add_t);
+        bl.addSpacing(12)
+        self._rebuild_tender_list()
+
+        # Custom tender activities
+        self._sec_header(bl, "TENDER ACTIVITY TYPES")
+        act_info = label("These activities appear in the tender status dropdowns. "
+                         "'Stowed' is always available and cannot be removed.",
+                         8, False, TL)
+        act_info.setWordWrap(True)
+        bl.addWidget(act_info);
+        bl.addSpacing(6)
+
+        self._act_list = QWidget();
+        self._act_list.setStyleSheet(f"background:{BG};")
+        self._act_list_layout = QVBoxLayout(self._act_list)
+        self._act_list_layout.setContentsMargins(0, 4, 0, 4);
+        self._act_list_layout.setSpacing(4)
+        bl.addWidget(self._act_list)
+
+        add_act_row = QHBoxLayout()
+        self._new_act_edit = QLineEdit()
+        self._new_act_edit.setPlaceholderText("New activity name…")
+        self._new_act_edit.setFixedHeight(32)
+        add_act_btn = QPushButton("＋  Add Activity")
+        add_act_btn.setFixedHeight(32);
+        add_act_btn.setFixedWidth(140)
+        add_act_btn.setProperty("action", "primary")
+        add_act_btn.clicked.connect(self._add_activity)
+        self._new_act_edit.returnPressed.connect(self._add_activity)
+        add_act_row.addWidget(self._new_act_edit);
+        add_act_row.addWidget(add_act_btn)
+        add_act_row.addStretch()
+        bl.addLayout(add_act_row);
+        bl.addSpacing(12)
+        self._rebuild_activity_list()
+
+        # Systems
+        self._sec_header(bl,"SYSTEM STATUS")
+        sg = QWidget(); sg.setStyleSheet(f"background:{BG};"); sgl = QGridLayout(sg)
+        sgl.setContentsMargins(0,8,0,16); sgl.setSpacing(8)
+        self._sys_combos = {}
+        for i,(sn,sv) in enumerate(self.app.cfg.d.get("systems",{}).items()):
+            r=i//2; c=(i%2)*3
+            sgl.addWidget(label(sn,9,False,TM), r, c)
+            cb=QComboBox(); cb.addItems(["green","amber","red","offline"])
+            cb.setCurrentText(sv); cb.setFixedWidth(120)
+            sgl.addWidget(cb, r, c+1)
+            self._sys_combos[sn]=cb
+        bl.addWidget(sg)
+
+        # Bottom
+        bot = QHBoxLayout()
+        rst = QPushButton("↺  Reset to Defaults"); rst.setProperty("action","danger")
+        rst.clicked.connect(self._reset)
+        sav2= QPushButton("💾  Save All Settings"); sav2.setProperty("action","primary")
+        sav2.clicked.connect(self._save_all)
+        bot.addWidget(rst); bot.addStretch(); bot.addWidget(sav2)
+        bl.addLayout(bot)
+        bl.addStretch()
+
+        sc = make_scroll(body); root.addWidget(sc,1)
+
+    def _sec_header(self, layout, title):
+        h = QWidget(); h.setFixedHeight(40); h.setStyleSheet(f"background:{BG4};border-radius:6px;")
+        hl = QHBoxLayout(h); hl.setContentsMargins(16,0,16,0)
+        hl.addWidget(label(title,9,True,GOLD))
+        layout.addSpacing(8); layout.addWidget(h); layout.addSpacing(4)
+
+    def _section(self, layout, title, cfg_key, fields):
+        self._sec_header(layout, title)
+        g = QWidget(); g.setStyleSheet(f"background:{BG};")
+        gl = QGridLayout(g); gl.setContentsMargins(0,8,0,16); gl.setSpacing(8)
+        gl.setColumnStretch(1,1); gl.setColumnStretch(3,1)
+        src = self.app.cfg.d.get(cfg_key,{})
+        if cfg_key not in self._vars: self._vars[cfg_key]={}
+        for i,(lbl_t,key) in enumerate(fields):
+            r=i//2; c=(i%2)*2
+            gl.addWidget(label(lbl_t,9,False,TM),r,c)
+            v=QLineEdit(str(src.get(key,"")))
+            gl.addWidget(v,r,c+1)
+            self._vars[cfg_key][key]=v
+        layout.addWidget(g)
+        return g
+
+    # ── Generic item-list builder (doors, platforms, tenders) ─────────────────
+    def _build_item_list(self, layout_widget, layout_attr, items, fields, del_fn, row_var_attr):
+        """
+        Rebuild a settings list section generically.
+        items      : list of dicts from cfg
+        fields     : list of (cfg_key, placeholder, stretch) tuples
+        del_fn     : callable(item_id) to delete an item
+        row_var_attr: name of the instance list to populate [(id, *QLineEdits)]
+        """
+        lo = getattr(self, layout_attr)
+        while lo.count():
+            item = lo.takeAt(0)
+            child = item.widget()
+            if child:
+                child.setParent(None)
+                child.deleteLater()
+        row_vars = []
+        for item in items:
+            row = QWidget(); row.setStyleSheet(f"background:{BG3};border-radius:6px;")
+            rl  = QHBoxLayout(row); rl.setContentsMargins(10,6,10,6); rl.setSpacing(6)
+            rl.addWidget(label(f"#{item['id']}",9,False,TL))
+            edits = []
+            for key, placeholder, stretch in fields:
+                e = QLineEdit(str(item.get(key, "")))
+                e.setPlaceholderText(placeholder)
+                rl.addWidget(e, stretch)
+                edits.append(e)
+            del_btn = QPushButton("✕")
+            del_btn.setFixedSize(32, 32)
+            del_btn.setProperty("action", "danger")
+            del_btn.clicked.connect(lambda _, iid=item["id"]: del_fn(iid))
+            rl.addWidget(del_btn)
+            lo.addWidget(row)
+            row_vars.append((item["id"], *edits))
+        setattr(self, row_var_attr, row_vars)
+
+    def _rebuild_door_list(self):
+        self._build_item_list(
+            self._door_list, "_door_list_layout",
+            self.app.cfg.d.get("shell_doors", []),
+            [("name","Door name",2), ("deck","Deck / Location",1)],
+            self._del_door, "_door_row_vars"
+        )
+
+    def _rebuild_plat_list(self):
+        self._build_item_list(
+            self._plat_list, "_plat_list_layout",
+            self.app.cfg.d.get("platforms", []),
+            [("name","Platform name",2), ("position","Position",1)],
+            self._del_plat, "_plat_row_vars"
+        )
+
+    def _rebuild_tender_list(self):
+        self._build_item_list(
+            self._tend_list, "_tend_list_layout",
+            self.app.cfg.d.get("tenders", []),
+            [("name","Name",1), ("type","Type / Model",2)],
+            self._del_tender, "_tend_row_vars"
+        )
+
+    def _add_door(self):
+        nid=self.app.cfg.d.get("_next_door_id",9)
+        self.app.cfg.d["shell_doors"].append({"id":nid,"name":f"Shell Door {nid}","open":False,"deck":"—"})
+        self.app.cfg.d["_next_door_id"]=nid+1; self._rebuild_door_list()
+
+    def _del_door(self, door_id):
+        self.app.cfg.d["shell_doors"]=[d for d in self.app.cfg.d["shell_doors"] if d["id"]!=door_id]
+        self._rebuild_door_list()
+
+    def _add_plat(self):
+        nid=self.app.cfg.d.get("_next_platform_id",7)
+        self.app.cfg.d["platforms"].append({"id":nid,"name":f"Platform {nid}","deployed":False,"position":"—"})
+        self.app.cfg.d["_next_platform_id"]=nid+1; self._rebuild_plat_list()
+
+    def _del_plat(self, pid):
+        self.app.cfg.d["platforms"]=[p for p in self.app.cfg.d["platforms"] if p["id"]!=pid]
+        self._rebuild_plat_list()
+
+    def _add_tender(self):
+        ts=self.app.cfg.d.setdefault("tenders",[])
+        nid=max((t["id"] for t in ts),default=0)+1
+        ts.append({"id":nid,"name":f"Tender {nid}","type":"—",
+                   "operational":False,"activity":"Stowed"})
+        self._rebuild_tender_list()
+
+    def _del_tender(self, tid):
+        self.app.cfg.d["tenders"]=[t for t in self.app.cfg.d.get("tenders",[]) if t["id"]!=tid]
+        self._rebuild_tender_list()
+
+    def _upload_ga(self):
+        path,_ = QFileDialog.getOpenFileName(self,"Select GA Schematic","",
+            "Image files (*.png *.jpg *.jpeg *.gif *.bmp *.tif *.tiff);;All files (*.*)")
+        if not path: return
+        dest=os.path.join(ASSETS_DIR,"ga_schematic"+os.path.splitext(path)[1])
+        shutil.copy2(path,dest)
+        self.app.cfg.d["ga_image_path"]=dest; self.app.cfg.save()
+        self._ga_lbl.setText(os.path.basename(dest))
+        self._ga_lbl.setStyleSheet(f"color:{TEAL};background:transparent;")
+        if QMessageBox.question(self,"Uploaded",
+            "Schematic uploaded.\n\nPlace doors and platforms on it now?",
+            QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No
+        ) == QMessageBox.StandardButton.Yes:
+            self._place_markers()
+
+    def _place_markers(self):
+        def after():
+            self.app.refresh_all()
+            self.app.tabs["schematics"].rebuild_ga()
+        dlg = GAPlacementDialog(self.app.cfg, on_done=after, parent=self.window())
+        dlg.exec()
+
+    def _rebuild_activity_list(self):
+        lo = self._act_list_layout
+        while lo.count():
+            item = lo.takeAt(0)
+            if item.widget(): item.widget().deleteLater()
+        acts = self.app.cfg.d.get("tender_activities", [])
+        for act in acts:
+            row = QWidget();
+            row.setStyleSheet(f"background:{BG3};border-radius:6px;")
+            rl = QHBoxLayout(row);
+            rl.setContentsMargins(10, 5, 6, 5);
+            rl.setSpacing(8)
+            rl.addWidget(label(act, 9, False, TH), 1)
+            if act != "Stowed":
+                del_btn = QPushButton("✕")
+                del_btn.setFixedSize(28, 28)
+                del_btn.setProperty("action", "danger")
+                del_btn.clicked.connect(lambda _, a=act: self._del_activity(a))
+                rl.addWidget(del_btn)
+            self._act_list_layout.addWidget(row)
+
+    def _add_activity(self):
+        name = self._new_act_edit.text().strip()
+        if not name: return
+        acts = self.app.cfg.d.setdefault("tender_activities", [])
+        if name not in acts:
+            acts.append(name)
+            self.app.cfg.save()
+            self._rebuild_activity_list()
+            # Refresh dashboard Zone 4 so new activity appears immediately
+            if "dashboard" in self.app.tabs:
+                self.app.tabs["dashboard"]._build_tender_status()
+        self._new_act_edit.clear()
+
+    def _del_activity(self, name):
+        acts = self.app.cfg.d.get("tender_activities", [])
+        if name in acts:
+            acts.remove(name)
+            self.app.cfg.save()
+            self._rebuild_activity_list()
+            if "dashboard" in self.app.tabs:
+                self.app.tabs["dashboard"]._build_tender_status()
+                
+    def _save_all(self):
+        cfg = self.app.cfg
+        for sec,fields in self._vars.items():
+            for key,widget in fields.items():
+                val=widget.text().strip()
+                if key in ("max_guests","max_crew","current_guests","current_crew"):
+                    try: val=int(val)
+                    except: val=0
+                cfg.d[sec][key]=val
+        cfg.d["weather"]["api_key"]  = self._wx_key.text().strip()
+        cfg.d["weather"]["use_mock"] = self._wx_mock.isChecked()
+        door_map = {d["id"]: d for d in cfg.d["shell_doors"]}
+        for did, nv, dv in self._door_row_vars:
+            if did in door_map:
+                door_map[did]["name"] = nv.text().strip()
+                door_map[did]["deck"] = dv.text().strip()
+        plat_map = {p["id"]: p for p in cfg.d["platforms"]}
+        for pid, nv, pv in self._plat_row_vars:
+            if pid in plat_map:
+                plat_map[pid]["name"]     = nv.text().strip()
+                plat_map[pid]["position"] = pv.text().strip()
+        tend_map = {t["id"]: t for t in cfg.d.get("tenders", [])}
+        for tid, nv, tv in self._tend_row_vars:
+            if tid in tend_map:
+                tend_map[tid]["name"] = nv.text().strip()
+                tend_map[tid]["type"] = tv.text().strip()
+        for sn,cb in self._sys_combos.items():
+            cfg.d["systems"][sn]=cb.currentText()
+        cfg.save(); self.app.refresh_all()
+        QMessageBox.information(self,"Saved","Configuration saved successfully.")
+
+    def _reset(self):
+        if QMessageBox.question(self,"Reset","Reset ALL settings to defaults?",
+            QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No
+        ) == QMessageBox.StandardButton.Yes:
+            self.app.cfg.d=copy.deepcopy(DEFAULT_CFG); self.app.cfg.save()
+            self.app.refresh_all()
+
+    def refresh(self): pass
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# MAIN WINDOW
+# ══════════════════════════════════════════════════════════════════════════════
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.cfg          = Config()
+        self.weather_data = dict(MOCK_WX)
+        self._weather_worker = None
+        self.setWindowTitle("Superyacht Bridge Status Board")
+        self.setStyleSheet(QSS)
+        self.showFullScreen()
+
+        # Shortcuts
+        QShortcut(QKeySequence("F11"),    self, activated=self._toggle_fs)
+        QShortcut(QKeySequence("Escape"), self, activated=self._exit_fs)
+
+        self._build()
+
+        # Weather timer
+        self._wx_timer = QTimer(self); self._wx_timer.timeout.connect(self.fetch_weather)
+        self._wx_timer.start(600_000)
+        self.fetch_weather()
+
+        # Clock
+        self._clock_timer = QTimer(self); self._clock_timer.timeout.connect(self._tick_clock)
+        self._clock_timer.start(1000); self._tick_clock()
+
+    def _toggle_fs(self):
+        if self.isFullScreen(): self.showNormal()
+        else: self.showFullScreen()
+
+    def _exit_fs(self):
+        if self.isFullScreen(): self.showNormal()
+
+    def _build(self):
+        root = QWidget(); self.setCentralWidget(root)
+        rl = QVBoxLayout(root); rl.setContentsMargins(0,0,0,0); rl.setSpacing(0)
+
+        # Gold top line
+        tl = QFrame(); tl.setFixedHeight(2); tl.setStyleSheet(f"background:{GOLD};")
+        rl.addWidget(tl)
+
+        # Header
+        self._hdr = QWidget(); self._hdr.setStyleSheet(f"background:{BG2};")
+        self._hdr.setFixedHeight(80)
+        rl.addWidget(self._hdr); rl.addWidget(divider())
+        self._build_header()
+
+        # Voyage bar
+        self._voy = QWidget(); self._voy.setStyleSheet(f"background:{BG3};")
+        self._voy.setFixedHeight(48)
+        rl.addWidget(self._voy); rl.addWidget(divider())
+        self._build_voyage_bar()
+
+        # Tab bar
+        tb = QWidget(); tb.setStyleSheet(f"background:{BG3};"); tb.setFixedHeight(50)
+        tbl = QHBoxLayout(tb); tbl.setContentsMargins(0,0,0,0); tbl.setSpacing(0)
+        self.tabs = {}
+        self._tab_btns = {}
+
+        content = QStackedWidget()
+        tab_defs = [
+            ("dashboard",  "⊞  Dashboard"),
+            ("doors",      "⊟  Doors & Platforms"),
+            ("runs",       "⛵  Tender Runs"),
+            ("schematics", "📐  Schematics"),
+            ("settings",   "⚙  Settings"),
+        ]
+        tab_classes = {
+            "dashboard":  lambda: DashboardTab(self),
+            "doors":      lambda: DoorsTab(self),
+            "runs":       lambda: TenderRunsTab(self),
+            "schematics": lambda: SchematicsTab(self),
+            "settings":   lambda: SettingsTab(self),
+        }
+        for key, lbl in tab_defs:
+            tab = tab_classes[key]()
+            self.tabs[key] = tab
+            content.addWidget(tab)
+            btn = QPushButton(lbl); btn.setProperty("tab","true"); btn.setProperty("active","false")
+            btn.setStyleSheet(QSS)
+            btn.clicked.connect(lambda _,k=key: self._switch_tab(k))
+            tbl.addWidget(btn); self._tab_btns[key] = btn
+
+        tbl.addStretch()
+        rl.addWidget(tb); rl.addWidget(divider())
+        self._content = content
+        rl.addWidget(content, 1)
+        self._switch_tab("dashboard")
+
+    def _build_header(self):
+        _clear(self._hdr)
+        hl = QHBoxLayout(self._hdr); hl.setContentsMargins(20,0,20,0); hl.setSpacing(16)
+        v = self.cfg.d["vessel"]
+
+        # Vessel name
+        name_f = QVBoxLayout(); name_f.setSpacing(2)
+        name_f.addWidget(label(v.get("name","—"),20,True,GOLD))
+        name_f.addWidget(label(f"{v.get('flag','')}  {v.get('call_sign','')}  ·  {v.get('imo','')}",9,False,TM))
+        hl.addLayout(name_f)
+        hl.addWidget(vdivider()); hl.addSpacing(8)
+
+        # Guest / crew
+        for lbl_t, cur, mx, col in [
+            ("GUESTS", v.get("current_guests",0), v.get("max_guests",12), BLUE),
+            ("CREW",   v.get("current_crew",0),   v.get("max_crew",26),   TEAL),
+        ]:
+            c = Card(BG3, BD, 8); c.setMinimumSize(110, 54); c.setMaximumHeight(64)
+            cl = QVBoxLayout(c); cl.setContentsMargins(12,6,12,6); cl.setSpacing(2)
+            cl.addWidget(label(lbl_t,8,False,TM))
+            rv = QHBoxLayout()
+            rv.addWidget(label(str(cur),22,True,col))
+            rv.addWidget(label(f"/{mx}",11,False,TM)); rv.addStretch()
+            cl.addLayout(rv); hl.addWidget(c)
+
+        # Door pill
+        doors  = self.cfg.d.get("shell_doors",[])
+        open_n = sum(1 for d in doors if d.get("open"))
+        pc = RED if open_n else GREEN
+        pb = R_BG if open_n else G_BG
+        pill = Card(pb, R_BD if open_n else G_BD, 8); pill.setMinimumSize(100,54); pill.setMaximumHeight(64)
+        pll  = QVBoxLayout(pill); pll.setContentsMargins(10,6,10,6); pll.setSpacing(2)
+        pll.addWidget(label("DOORS",7,False,pc))
+        pll.addWidget(label(f"⚠ {open_n} OPEN" if open_n else "✓ CLOSED",11,True,pc))
+        hl.addWidget(pill)
+
+        hl.addStretch()
+
+        # Clock
+        self._clock_lbl = label("",26,True,TEAL)
+        f_clock = QFont("Consolas", 26); f_clock.setBold(True)
+        self._clock_lbl.setFont(f_clock)
+        self._date_lbl  = label("",9,False,TM)
+        cl2 = QVBoxLayout(); cl2.setSpacing(2); cl2.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self._clock_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self._date_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
+        cl2.addWidget(self._clock_lbl); cl2.addWidget(self._date_lbl)
+        cl2.addWidget(label("UTC",8,False,TL))
+        hl.addLayout(cl2)
+
+    def _build_voyage_bar(self):
+        _clear(self._voy)
+        vl = QHBoxLayout(self._voy); vl.setContentsMargins(20,0,20,0); vl.setSpacing(0)
+        voy = self.cfg.d["voyage"]
+        status = voy.get("status","")
+        sc = GREEN if status=="UNDERWAY" else AMBER if status=="AT ANCHOR" else TM
+
+        # Location → destination
+        vl.addWidget(label("📍",11,False,TH))
+        vl.addWidget(label(f"  {voy.get('current_location','—')}",11,True,TH))
+        vl.addSpacing(16); vl.addWidget(label("→",14,False,TL)); vl.addSpacing(16)
+        vl.addWidget(label("⚑",11,False,GOLD))
+        vl.addWidget(label(f"  {voy.get('next_location','—')}",11,True,GOLD))
+        vl.addWidget(vdivider()); vl.addSpacing(16)
+
+        for lbl_t, val, col in [
+            ("STATUS", status, sc),
+            ("ETD",    voy.get("etd","—"), TH),
+            ("ETA",    voy.get("eta","—"), TH),
+        ]:
+            f2 = QVBoxLayout(); f2.setSpacing(0)
+            f2.addWidget(label(lbl_t,8,False,TL))
+            f2.addWidget(label(val,10,True,col))
+            vl.addLayout(f2); vl.addSpacing(24)
+        vl.addStretch()
+
+    def _switch_tab(self, key):
+        idx = list(self.tabs.keys()).index(key)
+        self._content.setCurrentIndex(idx)
+        for k,b in self._tab_btns.items():
+            active = str(k==key).lower()
+            b.setProperty("active",active)
+            b.setStyleSheet(QSS)
+
+    def _tick_clock(self):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        if hasattr(self,"_clock_lbl"):
+            self._clock_lbl.setText(now.strftime("%H:%M:%S"))
+            self._date_lbl.setText(now.strftime("%a %d %b %Y"))
+
+    def fetch_weather(self):
+        self._weather_worker = WeatherWorker(self.cfg)
+        self._weather_worker.result.connect(self._on_wx)
+        self._weather_worker.start()
+
+    def _on_wx(self, data):
+        self.weather_data = data
+        if "dashboard" in self.tabs:
+            self.tabs["dashboard"].on_wx(data)
+
+    def on_item_toggled(self):
+        """Called by GAMarkerItem after a toggle on the schematic.
+        Refreshes dashboard, door tab banners, and GA marker appearance.
+        """
+        self.refresh_dashboard()
+        self.refresh_ga()
+        if "doors" in self.tabs:
+            self.tabs["doors"].refresh()
+
+    def refresh_dashboard(self):
+        self.tabs["dashboard"].refresh()
+        self._build_header()
+        self._build_voyage_bar()
+
+    def refresh_ga(self):
+        sc = self.tabs.get("schematics")
+        if sc:
+            sc.refresh()
+
+    def refresh_all(self):
+        self._build_header()
+        self._build_voyage_bar()
+        for tab in self.tabs.values():
+            if hasattr(tab, "refresh"):
+                tab.refresh()
+        self.tabs["doors"].rebuild()
+        sc = self.tabs.get("schematics")
+        if sc:
+            sc._ga.redraw()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# ENTRY POINT
+# ══════════════════════════════════════════════════════════════════════════════
+def main():
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+
+    # Dark base palette so Qt-internal chrome matches our theme
+    pal = QPalette()
+    pal.setColor(QPalette.ColorRole.Window,        QColor(BG))
+    pal.setColor(QPalette.ColorRole.WindowText,    QColor(TH))
+    pal.setColor(QPalette.ColorRole.Base,          QColor(BG2))
+    pal.setColor(QPalette.ColorRole.AlternateBase, QColor(BG3))
+    pal.setColor(QPalette.ColorRole.Text,          QColor(TH))
+    pal.setColor(QPalette.ColorRole.Button,        QColor(BG3))
+    pal.setColor(QPalette.ColorRole.ButtonText,    QColor(TH))
+    pal.setColor(QPalette.ColorRole.Highlight,     QColor(BLUE_D))
+    pal.setColor(QPalette.ColorRole.HighlightedText, QColor(TH))
+    pal.setColor(QPalette.ColorRole.Link,          QColor(TEAL))
+    pal.setColor(QPalette.ColorRole.ToolTipBase,   QColor(GOLD))
+    pal.setColor(QPalette.ColorRole.ToolTipText,   QColor(BG))
+    app.setPalette(pal)
+    app.setStyleSheet(QSS)
+
+    win = MainWindow()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
